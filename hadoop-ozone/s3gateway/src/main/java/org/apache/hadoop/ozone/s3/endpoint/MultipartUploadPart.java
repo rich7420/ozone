@@ -93,16 +93,16 @@ final class MultipartUploadPart {
   }
 
   private Response execute(long length, InputStream body) throws IOException, OS3Exception {
-    final int partNumber = endpoint.queryParams().getInt(QueryParams.PART_NUMBER, 0);
-    String copyHeader = null;
+    final String copyHeader = endpoint.getHeaders().getHeaderString(COPY_SOURCE_HEADER);
+    int partNumber = 0;
     MultiDigestInputStream multiDigestInputStream = null;
     try {
+      partNumber = endpoint.queryParams().getInt(QueryParams.PART_NUMBER, 0);
       String amzDecodedLength = endpoint.getHeaders().getHeaderString(DECODED_CONTENT_LENGTH_HEADER);
       S3ChunkInputStreamInfo chunkInputStreamInfo = endpoint.getS3ChunkInputStreamInfo(
           body, length, amzDecodedLength, key);
       multiDigestInputStream = chunkInputStreamInfo.getMultiDigestInputStream();
 
-      copyHeader = endpoint.getHeaders().getHeaderString(COPY_SOURCE_HEADER);
       ReplicationConfig replicationConfig = endpoint.getReplicationConfig(ozoneBucket);
       boolean enableEC = ObjectEndpoint.isECEnabled(ozoneBucket, replicationConfig);
 
@@ -146,6 +146,9 @@ final class MultipartUploadPart {
           ozoneBucket, key, expectedLength, partNumber, uploadID, endpoint.getChunkSize(),
           multiDigestInputStream, perf, endpoint.getHeaders(), wantDerivedKey,
           derivedKey -> endpoint.attachChunkValidator(chunkInputStreamInfo, key, derivedKey));
+      endpoint.getMetrics().incPutKeySuccessLength(partResult.getSize());
+      perf.appendSizeBytes(partResult.getSize());
+      endpoint.getMetrics().updateCreateMultipartKeySuccessStats(startNanos);
       return Response.ok().header(HttpHeaders.ETAG, wrapInQuotes(partResult.getETag())).build();
     }
 

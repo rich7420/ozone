@@ -81,9 +81,14 @@ final class ObjectCopy {
   static Response copyObject(ObjectEndpoint endpoint, OzoneBucket destinationBucket,
       String destKey, ReplicationConfig replicationConfig, Map<String, String> sseHeaders,
       PerformanceStringBuilder perf) throws OS3Exception, IOException {
-    CopyObjectResponse response = new ObjectCopy(endpoint, destinationBucket, destKey, perf)
-        .execute(replicationConfig, sseHeaders);
-    return Response.status(Status.OK).entity(response).header("Connection", "close").build();
+    ObjectCopy copy = new ObjectCopy(endpoint, destinationBucket, destKey, perf);
+    try {
+      CopyObjectResponse response = copy.execute(replicationConfig, sseHeaders);
+      return Response.status(Status.OK).entity(response).header("Connection", "close").build();
+    } catch (IOException | RuntimeException ex) {
+      endpoint.getMetrics().updateCopyObjectFailureStats(copy.startNanos);
+      throw ex;
+    }
   }
 
   private CopyObjectResponse execute(ReplicationConfig replicationConfig,
