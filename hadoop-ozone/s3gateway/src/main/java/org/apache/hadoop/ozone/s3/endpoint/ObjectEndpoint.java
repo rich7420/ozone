@@ -198,13 +198,13 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       bucket = context.getBucket();
       sseHeaders = ServerSideEncryption.checkWrite(getHeaders(), bucket, keyPath);
       length = getContentLength();
-      replicationConfig = StringUtils.isNotEmpty(uploadID) ? null : getReplicationConfig(bucket);
+      replicationConfig = uploadID != null ? null : getReplicationConfig(bucket);
     } catch (IOException | RuntimeException ex) {
       recordPutFailure(uploadID, copyHeader, startNanos);
       throw ex;
     }
 
-    if (StringUtils.isNotEmpty(uploadID)) {
+    if (uploadID != null) {
       context.setAction(copyHeader == null
           ? S3GAction.CREATE_MULTIPART_KEY
           : S3GAction.CREATE_MULTIPART_KEY_BY_COPY);
@@ -225,7 +225,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
   private void recordPutFailure(String uploadID, String copyHeader, long startNanos) {
     if (copyHeader != null) {
       getMetrics().updateCopyObjectFailureStats(startNanos);
-    } else if (StringUtils.isNotEmpty(uploadID)) {
+    } else if (uploadID != null) {
       getMetrics().updateCreateMultipartKeyFailureStats(startNanos);
     } else {
       getMetrics().updateCreateKeyFailureStats(startNanos);

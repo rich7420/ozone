@@ -97,6 +97,10 @@ final class MultipartUploadPart {
     int partNumber = 0;
     MultiDigestInputStream multiDigestInputStream = null;
     try {
+      if (uploadID.isEmpty()) {
+        // An empty uploadId names no upload; letting it fall through would overwrite the committed key.
+        throw newError(NO_SUCH_UPLOAD, uploadID);
+      }
       partNumber = endpoint.queryParams().getInt(QueryParams.PART_NUMBER, 0);
       String amzDecodedLength = endpoint.getHeaders().getHeaderString(DECODED_CONTENT_LENGTH_HEADER);
       S3ChunkInputStreamInfo chunkInputStreamInfo = endpoint.getS3ChunkInputStreamInfo(

@@ -1818,6 +1818,37 @@ class TestObjectPut {
   }
 
   @Test
+  void testPutWithEmptyUploadIdRejectsWithoutOverwritingKey() throws Exception {
+    assertSucceeds(() -> putObject("original"));
+    long oriMpuFailure = objectEndpoint.getMetrics().getCreateMultipartKeyFailure();
+    long oriCreateKeyFailure = objectEndpoint.getMetrics().getCreateKeyFailure();
+
+    // PUT ?uploadId= targets a nonexistent upload and must not fall through to overwrite the committed key.
+    assertErrorResponse(S3ErrorTable.NO_SUCH_UPLOAD,
+        () -> put(objectEndpoint, BUCKET_NAME, KEY_NAME, 1, "", "replacement"));
+
+    assertKeyContent(bucket, KEY_NAME, "original");
+    assertEquals(1L, objectEndpoint.getMetrics().getCreateMultipartKeyFailure() - oriMpuFailure);
+    assertEquals(0L, objectEndpoint.getMetrics().getCreateKeyFailure() - oriCreateKeyFailure);
+  }
+
+  @Test
+  void testPutCopyWithEmptyUploadIdRejectsWithoutOverwritingKey() throws Exception {
+    assertSucceeds(() -> putObject("original"));
+    assertSucceeds(() -> put(objectEndpoint, BUCKET_NAME, "src", "source-data"));
+    when(headers.getHeaderString(COPY_SOURCE_HEADER)).thenReturn(BUCKET_NAME + "/src");
+    long oriCopyFailure = objectEndpoint.getMetrics().getCopyObjectFailure();
+    long oriCreateKeyFailure = objectEndpoint.getMetrics().getCreateKeyFailure();
+
+    assertErrorResponse(S3ErrorTable.NO_SUCH_UPLOAD,
+        () -> put(objectEndpoint, BUCKET_NAME, KEY_NAME, 1, "", ""));
+
+    assertKeyContent(bucket, KEY_NAME, "original");
+    assertEquals(1L, objectEndpoint.getMetrics().getCopyObjectFailure() - oriCopyFailure);
+    assertEquals(0L, objectEndpoint.getMetrics().getCreateKeyFailure() - oriCreateKeyFailure);
+  }
+
+  @Test
   void testParseETag() {
     assertEquals("abc123", parseETag("\"abc123\""));
     assertEquals("abc123", parseETag("abc123"));
