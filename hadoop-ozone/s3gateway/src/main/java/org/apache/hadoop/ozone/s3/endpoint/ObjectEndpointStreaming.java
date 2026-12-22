@@ -68,7 +68,7 @@ final class ObjectEndpointStreaming {
       HttpHeaders headers, boolean isSignedPayload,
       PerformanceStringBuilder perf,
       S3ConditionalRequest.WriteConditions writeConditions,
-      boolean derivedKeyPiggyBacking, Consumer<ByteBuffer> onKeyOpened)
+      boolean derivedKeyPiggyBacking, Consumer<S3ObjectWriteGuard> onKeyOpened)
       throws IOException, OS3Exception {
 
     try {
@@ -114,7 +114,7 @@ final class ObjectEndpointStreaming {
       boolean isSignedPayload,
       PerformanceStringBuilder perf,
       S3ConditionalRequest.WriteConditions writeConditions,
-      boolean derivedKeyPiggyBacking, Consumer<ByteBuffer> onKeyOpened)
+      boolean derivedKeyPiggyBacking, Consumer<S3ObjectWriteGuard> onKeyOpened)
       throws IOException, OS3Exception {
     long startNanos = Time.monotonicNowNanos();
     final String amzContentSha256Header = validateSignatureHeader(headers, keyPath, isSignedPayload);
@@ -126,7 +126,7 @@ final class ObjectEndpointStreaming {
     try (S3ObjectStreamingWriteGuard writeGuard =
         new S3ObjectStreamingWriteGuard(streamOutput, length, keyPath)) {
       long metadataLatencyNs = METRICS.updatePutKeyMetadataStats(startNanos);
-      writeGuard.onKeyOpened(onKeyOpened);
+      onKeyOpened.accept(writeGuard);
       writeLen = writeGuard.copyFrom(body, bufferSize);
       md5Hash = Hex.encodeHexString(body.getMessageDigest(OzoneConsts.MD5_HASH).digest());
       perf.appendMetaLatencyNanos(metadataLatencyNs);

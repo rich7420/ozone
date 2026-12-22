@@ -82,9 +82,8 @@ class ObjectAttributesHandler extends ObjectOperationHandler {
   private static final String ADDITIONAL_CHECKSUM_METADATA_PREFIX = "x-amz-checksum-";
 
   /**
-   * Returns whether key metadata contains a stored AWS additional checksum.
-   * Ozone does not persist {@code x-amz-checksum-*} on upload today, so this is
-   * false for normal objects until checksum storage is implemented.
+   * Checks multipart key metadata when deciding whether to include individual parts.
+   * A single-PUT trailer checksum is stored in a separate KeyInfo field.
    */
   static boolean hasStoredAdditionalChecksum(OzoneKey key) {
     if (key == null || key.getMetadata() == null) {
@@ -232,9 +231,9 @@ class ObjectAttributesHandler extends ObjectOperationHandler {
       }
     }
 
-    // ATTR_CHECKSUM is intentionally not populated: Ozone does not store non-MD5
-    // checksum algorithms in key metadata. The field is simply omitted from the
-    // response, which is valid per the S3 spec.
+    if (requested.contains(ATTR_CHECKSUM)) {
+      resp.setChecksum(ObjectChecksum.from(key.getS3ObjectChecksum()));
+    }
 
     return resp;
   }

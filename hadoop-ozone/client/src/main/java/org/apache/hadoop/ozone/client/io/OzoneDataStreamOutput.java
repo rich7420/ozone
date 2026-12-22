@@ -29,6 +29,7 @@ import org.apache.hadoop.fs.Syncable;
 import org.apache.hadoop.hdds.scm.storage.ByteBufferStreamOutput;
 import org.apache.hadoop.ozone.om.helpers.OmKeyCommitInfo;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.ratis.util.function.CheckedRunnable;
 
 /**
@@ -162,16 +163,21 @@ public class OzoneDataStreamOutput extends ByteBufferOutputStream
     return null;
   }
 
-  public void setPreCommits(
-      List<CheckedRunnable<IOException>> preCommits) {
-    KeyCommitOutput keyCommitOutput = getKeyCommitOutput();
-    if (keyCommitOutput != null) {
-      keyCommitOutput.setPreCommits(preCommits);
-      return;
+  public void setPreCommits(List<CheckedRunnable<IOException>> preCommits) {
+    requireKeyCommitOutput().setPreCommits(preCommits);
+  }
+
+  public void setS3ObjectChecksum(S3ObjectChecksum checksum) {
+    requireKeyCommitOutput().setS3ObjectChecksum(checksum);
+  }
+
+  private KeyCommitOutput requireKeyCommitOutput() {
+    KeyCommitOutput output = getKeyCommitOutput();
+    if (output == null) {
+      throw new IllegalStateException("Output stream is not backed by KeyCommitOutput: " +
+          byteBufferStreamOutput.getClass());
     }
-    throw new IllegalStateException(
-        "Output stream is not backed by KeyCommitOutput: " +
-            byteBufferStreamOutput.getClass());
+    return output;
   }
 
   private static OutputStream unwrap(OutputStream outputStream) {

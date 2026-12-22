@@ -1239,6 +1239,19 @@ message FileChecksumProto {
   optional MD5MD5Crc32FileChecksumProto md5Crc = 3;
 }
 
+// Digest of the decoded contents of a single S3 PutObject.
+message S3ObjectChecksum {
+    enum Algorithm {
+        CRC32 = 1;
+        CRC32C = 2;
+        CRC64NVME = 3;
+        SHA1 = 4;
+        SHA256 = 5;
+    }
+    optional Algorithm algorithm = 1;
+    optional bytes value = 2;
+}
+
 message KeyInfo {
     // When adding a new field, update SnapshotDiffValueParser.computeKeyInfoCompareSignature()
     // if it is required for snapshot diff comparisons.
@@ -1272,6 +1285,7 @@ message KeyInfo {
     optional uint64 expectedDataGeneration = 22;
     // See KeyArgs.partIv. Only set on the open key of a multipart upload part.
     optional bytes partIv = 23;
+    optional S3ObjectChecksum s3ObjectChecksum = 24;
 }
 
 // KeyInfoProtoLight is a lightweight subset of KeyInfo message containing
@@ -1704,6 +1718,7 @@ message CommitKeyRequest {
     required uint64 clientID = 2;
     optional bool hsync = 3;
     optional bool recovery = 4;
+    optional S3ObjectChecksum s3ObjectChecksum = 5;
 }
 
 message CommitKeyResponse {

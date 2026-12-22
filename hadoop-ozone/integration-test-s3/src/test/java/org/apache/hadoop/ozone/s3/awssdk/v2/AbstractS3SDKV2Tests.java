@@ -75,6 +75,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import java.util.zip.CRC32C;
 import javax.xml.bind.DatatypeConverter;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.RandomStringUtils;
@@ -150,7 +151,10 @@ import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketLifecycleConfiguration;
 import software.amazon.awssdk.services.s3.model.BucketType;
+import software.amazon.awssdk.services.s3.model.Checksum;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.ChecksumMode;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -562,10 +566,12 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
         }
       };
 
-      s3Client.putObject(b -> b.bucket(bucketName).key(keyName).checksumAlgorithm(ChecksumAlgorithm.CRC32_C)
+      PutObjectResponse put = s3Client.putObject(b -> b.bucket(bucketName).key(keyName)
+          .checksumAlgorithm(ChecksumAlgorithm.CRC32_C)
           .overrideConfiguration(o -> o.addPlugin(c -> c.overrideConfiguration(
               overrides -> overrides.addExecutionInterceptor(interceptor)))), RequestBody.empty());
 
+      assertNull(put.checksumType());
       assertThat(payloadModes).isNotEmpty().containsOnly(S3Consts.STREAMING_AWS4_HMAC_SHA256_PAYLOAD_TRAILER);
       try (OzoneClient ozoneClient = cluster.newClient()) {
         OzoneBucket bucket = ozoneClient.getObjectStore().getS3Bucket(bucketName);
@@ -597,7 +603,7 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"", "bar"})
+  @ValueSource(strings = {"", "123456789"})
   public void testPutObjectAsyncWithTrailingChecksum(String content) throws Exception {
     final String bucketName = getBucketName();
     final String keyName = getKeyName();
@@ -608,7 +614,86 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
         .get(30, TimeUnit.SECONDS);
 
     assertThat(response.eTag()).isNotEmpty();
+    String expected = content.isEmpty() ? "AAAAAA==" : "4waSgw==";
+    assertEquals(expected, response.checksumCRC32C());
+    assertEquals(expected, s3Client.headObject(b -> b.bucket(bucketName).key(keyName)
+        .checksumMode(ChecksumMode.ENABLED)).checksumCRC32C());
+    assertNull(s3Client.headObject(b -> b.bucket(bucketName).key(keyName)).checksumCRC32C());
+    assertEquals(ChecksumType.FULL_OBJECT, response.checksumType());
     assertThat(s3Client.getObjectAsBytes(b -> b.bucket(bucketName).key(keyName)).asUtf8String()).isEqualTo(content);
+  }
+
+  @Test
+  public void testReadTrailerChecksumAfterOmRestart() throws Exception {
+    String obs = getBucketName();
+    String fso = getBucketName();
+    s3Client.createBucket(b -> b.bucket(obs));
+    createFsoBucket(fso);
+    String ec = getBucketName();
+    try (OzoneClient client = cluster.newClient()) {
+      client.getObjectStore().getS3Volume().createBucket(ec, BucketArgs.newBuilder()
+          .setDefaultReplicationConfig(new DefaultReplicationConfig(new ECReplicationConfig("rs-3-2-1024k"))).build());
+    }
+    String key = getKeyName();
+    String expected = "4waSgw==";
+    List<String> buckets = Arrays.asList(obs, fso, ec);
+    for (String bucket : buckets) {
+      s3Client.putObject(b -> b.bucket(bucket).key(key).checksumAlgorithm(ChecksumAlgorithm.SHA256),
+          RequestBody.fromString("previous"));
+      s3Client.putObject(b -> b.bucket(bucket).key(key).checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+          RequestBody.fromString("123456789"));
+      s3Client.putObjectTagging(b -> b.bucket(bucket).key(key)
+          .tagging(t -> t.tagSet(Tag.builder().key("tag").value("value").build())));
+      S3Exception rejected = assertThrows(S3Exception.class, () -> s3Client.putObject(b -> b.bucket(bucket).key(key)
+          .contentMD5("AAAAAAAAAAAAAAAAAAAAAA==").checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+          RequestBody.fromString("replacement")));
+      assertEquals("BadDigest", rejected.awsErrorDetails().errorCode());
+    }
+
+    cluster.restartOzoneManager();
+    cluster.waitForClusterToBeReady();
+
+    for (String bucket : buckets) {
+      HeadObjectResponse head = s3Client.headObject(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
+      assertEquals(expected, head.checksumCRC32C());
+      assertNull(head.checksumSHA256());
+      assertEquals(ChecksumType.FULL_OBJECT, head.checksumType());
+
+      for (List<ObjectAttributes> attributes : Arrays.asList(Collections.singletonList(ObjectAttributes.CHECKSUM),
+          Arrays.asList(ObjectAttributes.CHECKSUM, ObjectAttributes.OBJECT_PARTS))) {
+        Checksum checksum = s3Client.getObjectAttributes(b -> b.bucket(bucket).key(key).objectAttributes(attributes))
+            .checksum();
+        assertEquals(expected, checksum.checksumCRC32C());
+        assertEquals(ChecksumType.FULL_OBJECT, checksum.checksumType());
+        assertNull(checksum.checksumSHA256());
+      }
+      assertNull(s3Client.getObjectAttributes(b -> b.bucket(bucket).key(key).objectAttributes(ObjectAttributes.E_TAG))
+          .checksum());
+
+      ResponseBytes<GetObjectResponse> downloaded = s3Client.getObjectAsBytes(b -> b.bucket(bucket).key(key)
+          .checksumMode(ChecksumMode.ENABLED));
+      assertEquals("123456789", downloaded.asUtf8String());
+      assertEquals(expected, downloaded.response().checksumCRC32C());
+      assertEquals(ChecksumType.FULL_OBJECT, downloaded.response().checksumType());
+      CRC32C crc = new CRC32C();
+      crc.update(downloaded.asByteArray());
+      assertEquals(downloaded.response().checksumCRC32C(),
+          Base64.getEncoder().encodeToString(ByteBuffer.allocate(4).putInt((int) crc.getValue()).array()));
+
+      assertNull(s3Client.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=0-8")
+          .checksumMode(ChecksumMode.ENABLED)).response().checksumType());
+      assertNull(s3Client.headObject(b -> b.bucket(bucket).key(key).partNumber(1).checksumMode(ChecksumMode.ENABLED))
+          .checksumCRC32C());
+
+      s3Client.copyObject(b -> b.sourceBucket(bucket).sourceKey(key).destinationBucket(bucket).destinationKey("copy"));
+      assertNull(s3Client.headObject(b -> b.bucket(bucket).key("copy").checksumMode(ChecksumMode.ENABLED))
+          .checksumType());
+      // A checksum supplied as an ordinary PUT header does not inherit the previous trailer.
+      s3Client.putObject(b -> b.bucket(bucket).key(key).checksumCRC32C("AAAAAA==")
+          .metadata(Collections.singletonMap("x-amz-checksum-crc32c", expected)), RequestBody.empty());
+      assertNull(s3Client.headObject(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED))
+          .checksumCRC32C());
+    }
   }
 
   @Test
@@ -617,6 +702,8 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
     final String keyName = getKeyName();
     final String content = "part1data";
     s3Client.createBucket(b -> b.bucket(bucketName));
+    s3Client.putObject(b -> b.bucket(bucketName).key(keyName).checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+        RequestBody.fromString("previous"));
     String uploadId = s3Client.createMultipartUpload(b -> b.bucket(bucketName).key(keyName)).uploadId();
 
     UploadPartResponse response = s3AsyncClient.uploadPart(b -> b.bucket(bucketName).key(keyName).uploadId(uploadId)
@@ -628,6 +715,8 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
         .multipartUpload(CompletedMultipartUpload.builder().parts(part).build()));
 
     assertThat(s3Client.getObjectAsBytes(b -> b.bucket(bucketName).key(keyName)).asUtf8String()).isEqualTo(content);
+    assertNull(s3Client.headObject(b -> b.bucket(bucketName).key(keyName).checksumMode(ChecksumMode.ENABLED))
+        .checksumType());
   }
 
   @ParameterizedTest
@@ -3432,11 +3521,11 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
   }
 
   @Test
-  public void testGetObjectAttributesChecksumOmitted() {
+  public void testGetObjectAttributesOmitsHeaderChecksum() {
     final String bucketName = getBucketName();
     final String keyName = getKeyName();
     s3Client.createBucket(b -> b.bucket(bucketName));
-    s3Client.putObject(b -> b.bucket(bucketName).key(keyName), RequestBody.fromString("checksum-test"));
+    s3Client.putObject(b -> b.bucket(bucketName).key(keyName).checksumCRC32C("AAAAAA=="), RequestBody.empty());
 
     GetObjectAttributesResponse attributesResponse = s3Client.getObjectAttributes(
         GetObjectAttributesRequest.builder()

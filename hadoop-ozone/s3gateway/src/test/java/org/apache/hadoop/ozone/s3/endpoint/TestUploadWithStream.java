@@ -220,7 +220,7 @@ public class TestUploadWithStream {
               new AuditLogger.PerformanceStringBuilder(),
               S3ConditionalRequest.parseWriteConditions(rest.getHeaders(),
                   S3KEY),
-              false, derivedKey -> { }));
+              false, guard -> { }));
       assertEquals("upload interrupted", ex.getMessage());
       assertThrows(IOException.class, () -> bucket.getKey(S3KEY));
     }

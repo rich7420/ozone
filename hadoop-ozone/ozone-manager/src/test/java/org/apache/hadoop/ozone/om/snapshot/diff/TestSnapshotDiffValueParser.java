@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
+import com.google.protobuf.ByteString;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -38,6 +39,7 @@ import org.apache.hadoop.ozone.om.helpers.OmDirectoryInfo;
 import org.apache.hadoop.ozone.om.helpers.OmKeyInfo;
 import org.apache.hadoop.ozone.om.helpers.OmKeyLocationInfo;
 import org.apache.hadoop.ozone.om.helpers.OmKeyLocationInfoGroup;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.junit.jupiter.api.Test;
 
 class TestSnapshotDiffValueParser {
@@ -100,6 +102,14 @@ class TestSnapshotDiffValueParser {
     byte[] checksumRaw = OmKeyInfo.getKeyTableCodec().toPersistedFormat(checksumChanged);
     assertFalse(Arrays.equals(SnapshotDiffValueParser.computeKeyInfoCompareSignature(rawData),
         SnapshotDiffValueParser.computeKeyInfoCompareSignature(checksumRaw)));
+
+    S3ObjectChecksum checksum = S3ObjectChecksum.newBuilder().setAlgorithm(S3ObjectChecksum.Algorithm.CRC32C)
+        .setValue(ByteString.copyFrom(new byte[4])).build();
+    OmKeyInfo withS3Checksum = keyInfo.toBuilder().setS3ObjectChecksum(checksum).build();
+    byte[] s3ChecksumRaw = OmKeyInfo.getKeyTableCodec().toPersistedFormat(withS3Checksum);
+    assertEquals(checksum, OmKeyInfo.getKeyTableCodec().fromPersistedFormat(s3ChecksumRaw).getS3ObjectChecksum());
+    assertFalse(Arrays.equals(SnapshotDiffValueParser.computeKeyInfoCompareSignature(rawData),
+        SnapshotDiffValueParser.computeKeyInfoCompareSignature(s3ChecksumRaw)));
 
     OmKeyInfo dataSizeChanged = createKeyInfo(100L, 200L, 2048L, createChecksum((byte) 1),
         createMetadata("meta", "one"), createTags("tag", "one"), createAcls(),

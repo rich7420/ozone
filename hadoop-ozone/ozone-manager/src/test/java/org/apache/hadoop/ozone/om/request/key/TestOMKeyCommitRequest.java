@@ -34,6 +34,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import jakarta.annotation.Nonnull;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -54,6 +55,7 @@ import org.apache.hadoop.ozone.OmUtils;
 import org.apache.hadoop.ozone.OzoneAcl;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.OzoneConsts;
+import org.apache.hadoop.ozone.OzoneManagerVersion;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
 import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.helpers.LifecycleExpirationInfo;
@@ -76,6 +78,7 @@ import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyArgs
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyLocation;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMRequest;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3Authentication;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.util.Time;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -88,12 +91,90 @@ import org.junit.jupiter.params.provider.ValueSource;
 public class TestOMKeyCommitRequest extends OMKeyRequestTests {
 
   private static final int DEFAULT_COMMIT_BLOCK_SIZE = 5;
+  private static final S3ObjectChecksum EMPTY_CRC32C = S3ObjectChecksum.newBuilder()
+      .setAlgorithm(S3ObjectChecksum.Algorithm.CRC32C).setValue(ByteString.copyFrom(new byte[4])).build();
 
   private String parentDir;
 
   @Test
   public void testPreExecute() throws Exception {
     doPreExecute(createCommitKeyRequest());
+  }
+
+  @Test
+  void testS3ChecksumCommitValidation() throws Exception {
+    OMRequest.Builder request = createCommitKeyRequest().toBuilder();
+    request.getCommitKeyRequestBuilder().setS3ObjectChecksum(EMPTY_CRC32C);
+    assertEquals(OMException.ResultCodes.INVALID_REQUEST,
+        assertThrows(OMException.class, () -> doPreExecute(request.build())).getResult());
+
+    request.setS3Authentication(S3Authentication.newBuilder().setAccessId("user"));
+    assertEquals(EMPTY_CRC32C, doPreExecute(request.build()).getCommitKeyRequest().getS3ObjectChecksum());
+    request.getCommitKeyRequestBuilder().setHsync(true);
+    assertEquals(OMException.ResultCodes.INVALID_REQUEST,
+        assertThrows(OMException.class, () -> doPreExecute(request.build())).getResult());
+    request.getCommitKeyRequestBuilder().setHsync(false).setRecovery(true);
+    assertEquals(OMException.ResultCodes.INVALID_REQUEST,
+        assertThrows(OMException.class, () -> doPreExecute(request.build())).getResult());
+
+    request.getCommitKeyRequestBuilder().setRecovery(false)
+        .setS3ObjectChecksum(EMPTY_CRC32C.toBuilder().clearAlgorithm());
+    assertEquals(OMException.ResultCodes.INVALID_REQUEST,
+        assertThrows(OMException.class, () -> doPreExecute(request.build())).getResult());
+
+    when(ozoneManager.getVersionManager().isAllowed(OzoneManagerVersion.S3_OBJECT_CHECKSUM)).thenReturn(false);
+    request.getCommitKeyRequestBuilder().setS3ObjectChecksum(EMPTY_CRC32C);
+    assertEquals(OMException.ResultCodes.NOT_SUPPORTED_OPERATION_PRIOR_FINALIZATION,
+        assertThrows(OMException.class, () -> doPreExecute(request.build())).getResult());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"CRC32,4", "CRC32C,4", "CRC64NVME,8", "SHA1,20", "SHA256,32"})
+  void testCommitS3ChecksumLength(S3ObjectChecksum.Algorithm algorithm, int length) throws Exception {
+    OMRequestTestUtils.addVolumeAndBucketToDB(volumeName, bucketName, omMetadataManager, getBucketLayout());
+    dataSize = 0;
+    addKeyToOpenKeyTable(Collections.emptyList());
+    OMRequest.Builder request = createCommitKeyRequest(Collections.emptyList(), false).toBuilder()
+        .setS3Authentication(S3Authentication.newBuilder().setAccessId("user"));
+    S3ObjectChecksum.Builder checksum = S3ObjectChecksum.newBuilder().setAlgorithm(algorithm);
+    for (int invalidLength : new int[] {length - 1, length + 1}) {
+      checksum.setValue(ByteString.copyFrom(new byte[invalidLength]));
+      request.getCommitKeyRequestBuilder().setS3ObjectChecksum(checksum);
+      assertEquals(OMException.ResultCodes.INVALID_REQUEST,
+          assertThrows(OMException.class, () -> doPreExecute(request.build())).getResult());
+    }
+    S3ObjectChecksum valid = checksum.setValue(ByteString.copyFrom(new byte[length])).build();
+    request.getCommitKeyRequestBuilder().setS3ObjectChecksum(valid);
+    OMKeyCommitRequest commit = getOmKeyCommitRequest(doPreExecute(request.build()));
+    assertEquals(OK, commit.validateAndUpdateCache(ozoneManager, 100L).getOMResponse().getStatus());
+    assertEquals(valid, omMetadataManager.getKeyTable(getBucketLayout()).get(getOzonePathKey()).getS3ObjectChecksum());
+  }
+
+  @Test
+  void testNativeHsyncAndRecoveryReplaceS3Checksum() throws Exception {
+    OMRequestTestUtils.addVolumeAndBucketToDB(volumeName, bucketName, omMetadataManager, getBucketLayout());
+    dataSize = 0;
+    addKeyToOpenKeyTable(Collections.emptyList());
+    OMRequest.Builder put = createCommitKeyRequest(Collections.emptyList(), false).toBuilder()
+        .setS3Authentication(S3Authentication.newBuilder().setAccessId("user"));
+    put.getCommitKeyRequestBuilder().setS3ObjectChecksum(EMPTY_CRC32C);
+    assertEquals(OK, getOmKeyCommitRequest(doPreExecute(put.build()))
+        .validateAndUpdateCache(ozoneManager, 100L).getOMResponse().getStatus());
+    String dbKey = getOzonePathKey();
+    assertEquals(EMPTY_CRC32C, omMetadataManager.getKeyTable(getBucketLayout()).get(dbKey).getS3ObjectChecksum());
+
+    clientID++;
+    addKeyToOpenKeyTable(Collections.emptyList());
+    OMRequest hsync = doPreExecute(createCommitKeyRequest(Collections.emptyList(), true));
+    assertEquals(OK, getOmKeyCommitRequest(hsync).validateAndUpdateCache(ozoneManager, 101L)
+        .getOMResponse().getStatus());
+    assertNull(omMetadataManager.getKeyTable(getBucketLayout()).get(dbKey).getS3ObjectChecksum());
+
+    OMRequest.Builder recovery = createCommitKeyRequest(Collections.emptyList(), false).toBuilder();
+    recovery.getCommitKeyRequestBuilder().setRecovery(true);
+    assertEquals(OK, getOmKeyCommitRequest(doPreExecute(recovery.build()))
+        .validateAndUpdateCache(ozoneManager, 102L).getOMResponse().getStatus());
+    assertNull(omMetadataManager.getKeyTable(getBucketLayout()).get(dbKey).getS3ObjectChecksum());
   }
 
   @Test

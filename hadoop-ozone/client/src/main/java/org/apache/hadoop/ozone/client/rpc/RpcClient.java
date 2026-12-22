@@ -2044,15 +2044,7 @@ public class RpcClient implements ClientProtocol {
       lastKeyOffset += info.getLength();
     }
 
-    return new OzoneKeyDetails(keyInfo.getVolumeName(), keyInfo.getBucketName(),
-        keyInfo.getKeyName(), keyInfo.getDataSize(), keyInfo.getCreationTime(),
-        keyInfo.getModificationTime(), ozoneKeyLocations,
-        keyInfo.getReplicationConfig(), keyInfo.getMetadata(),
-        keyInfo.getFileEncryptionInfo(),
-        () -> getInputStreamWithRetryFunction(keyInfo), keyInfo.isFile(),
-        keyInfo.getOwnerName(), keyInfo.getTags(),
-        keyInfo.getGeneration()
-    );
+    return new OzoneKeyDetails(keyInfo, ozoneKeyLocations, () -> getInputStreamWithRetryFunction(keyInfo));
   }
 
   @Override

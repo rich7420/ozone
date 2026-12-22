@@ -1626,7 +1626,9 @@ class TestObjectPut {
     when(headers.getHeaderString(DECODED_CONTENT_LENGTH_HEADER)).thenReturn("9");
     String validBody = signed ? signedChunkedBodyWithTrailer("123456789", header, checksum)
         : "9\r\n123456789\r\n0\r\n" + header + ":" + checksum + "\r\n\r\n";
-    assertSucceeds(() -> putObject(validBody));
+    Response response = putObject(validBody);
+    assertEquals(checksum, response.getHeaderString(header));
+    assertEquals("FULL_OBJECT", response.getHeaderString("x-amz-checksum-type"));
     assertKeyContent(bucket, KEY_NAME, "123456789");
     when(headers.getHeaderString(DECODED_CONTENT_LENGTH_HEADER)).thenReturn(String.valueOf(CONTENT.length()));
     assertErrorResponse(S3ErrorTable.BAD_DIGEST, () -> putObject(body));
@@ -1663,7 +1665,21 @@ class TestObjectPut {
     assertThatThrownBy(() -> fsoBucket.getKey("dir/")).isInstanceOf(IOException.class);
   }
 
+  @Test
+  void testTrailerChecksumBeforeOmFinalization() throws Exception {
+    ClientProtocol protocol = spy(objectEndpoint.getClientProtocol());
+    doReturn(OzoneManagerVersion.RENAME_KEY_REJECTS_NON_FSO).when(protocol).getOmVersion();
+    doReturn(protocol).when(objectEndpoint).getClientProtocol();
+    configureUnsignedTrailer(0, false);
+
+    Response response = putObject("0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n");
+    assertNull(response.getHeaderString("x-amz-checksum-crc32"));
+    assertNull(response.getHeaderString("x-amz-checksum-type"));
+    assertErrorResponse(S3ErrorTable.BAD_DIGEST, () -> putObject("0\r\nx-amz-checksum-crc32:y/Q5Jg==\r\n\r\n"));
+  }
+
   private void configureUnsignedTrailer(long decodedLength, boolean datastream) {
+    objectEndpoint.init();
     when(headers.getHeaderString(X_AMZ_CONTENT_SHA256)).thenReturn(STREAMING_UNSIGNED_PAYLOAD_TRAILER);
     when(headers.getHeaderString(DECODED_CONTENT_LENGTH_HEADER)).thenReturn(String.valueOf(decodedLength));
     when(headers.getHeaderString(X_AMZ_TRAILER)).thenReturn("x-amz-checksum-crc32");

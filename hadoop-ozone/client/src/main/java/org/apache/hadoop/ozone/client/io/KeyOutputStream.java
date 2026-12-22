@@ -61,6 +61,7 @@ import org.apache.hadoop.ozone.om.helpers.OmKeyLocationInfoGroup;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
 import org.apache.hadoop.ozone.om.helpers.OpenKeySession;
 import org.apache.hadoop.ozone.om.protocol.OzoneManagerProtocol;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.util.MetricUtil;
 import org.apache.ratis.protocol.exceptions.AlreadyClosedException;
 import org.apache.ratis.protocol.exceptions.RaftRetryFailureException;
@@ -108,6 +109,16 @@ public class KeyOutputStream extends OutputStream
   private final int maxConcurrentWritePerKey;
   private final KeyOutputStreamSemaphore keyOutputStreamSemaphore;
   private List<CheckedRunnable<IOException>> preCommits = Collections.emptyList();
+  private S3ObjectChecksum s3ObjectChecksum;
+
+  @Override
+  public void setS3ObjectChecksum(S3ObjectChecksum checksum) {
+    this.s3ObjectChecksum = checksum;
+  }
+
+  protected S3ObjectChecksum getS3ObjectChecksum() {
+    return s3ObjectChecksum;
+  }
 
   @Override
   public void setPreCommits(@Nonnull List<CheckedRunnable<IOException>> preCommits) {
@@ -658,7 +669,7 @@ public class KeyOutputStream extends OutputStream
         throw new InterruptedIOException(
             "Commit of key " + blockOutputStreamEntryPool.getKeyName() + " aborted: thread interrupted");
       }
-      blockOutputStreamEntryPool.commitKey(offset);
+      blockOutputStreamEntryPool.commitKey(offset, s3ObjectChecksum);
     } finally {
       blockOutputStreamEntryPool.cleanup();
     }

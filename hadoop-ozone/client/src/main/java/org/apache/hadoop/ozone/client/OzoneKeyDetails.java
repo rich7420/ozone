@@ -25,6 +25,7 @@ import org.apache.hadoop.fs.FileEncryptionInfo;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.client.io.OzoneInputStream;
+import org.apache.hadoop.ozone.om.helpers.OmKeyInfo;
 import org.apache.ratis.util.function.CheckedSupplier;
 
 /**
@@ -82,6 +83,15 @@ public class OzoneKeyDetails extends OzoneKey {
     this(volumeName, bucketName, keyName, size, creationTime,
         modificationTime, ozoneKeyLocations, replicationConfig, metadata, feInfo, contentSupplier,
         isFile, owner, tags, null);
+  }
+
+  public OzoneKeyDetails(OmKeyInfo keyInfo, List<OzoneKeyLocation> locations,
+      CheckedSupplier<OzoneInputStream, IOException> contentSupplier) {
+    super(keyInfo);
+    this.ozoneKeyLocations = locations;
+    this.feInfo = keyInfo.getFileEncryptionInfo();
+    this.contentSupplier = contentSupplier;
+    this.generation = keyInfo.getGeneration();
   }
 
   /**

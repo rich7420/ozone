@@ -949,6 +949,9 @@ public final class OzoneManagerProtocolClientSideTranslatorPB
     req.setClientID(clientId);
     req.setHsync(hsync);
     req.setRecovery(recovery);
+    if (!hsync && !recovery && args.getS3ObjectChecksum() != null) {
+      req.setS3ObjectChecksum(args.getS3ObjectChecksum());
+    }
 
     OMRequest omRequest = createOMRequest(Type.CommitKey)
         .setCommitKeyRequest(req)

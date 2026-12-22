@@ -24,6 +24,7 @@ import java.util.Map;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
 import org.apache.hadoop.hdds.client.ReplicationType;
 import org.apache.hadoop.ozone.om.helpers.OmKeyInfo;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 
 /**
  * A class that encapsulates OzoneKey.
@@ -74,6 +75,7 @@ public class OzoneKey {
    * Name of the KMS key the data is encrypted with, null if the key is not encrypted or it is not known.
    */
   private String encryptionKeyName;
+  private S3ObjectChecksum s3ObjectChecksum;
 
   @SuppressWarnings("parameternumber")
   public OzoneKey(String volumeName, String bucketName,
@@ -101,6 +103,16 @@ public class OzoneKey {
         modificationTime, replicationConfig, isFile, owner);
     this.metadata.putAll(metadata);
     this.tags.putAll(tags);
+  }
+
+  OzoneKey(OmKeyInfo keyInfo) {
+    this(keyInfo.getVolumeName(), keyInfo.getBucketName(), keyInfo.getKeyName(), keyInfo.getDataSize(),
+        keyInfo.getCreationTime(), keyInfo.getModificationTime(), keyInfo.getReplicationConfig(),
+        keyInfo.getMetadata(), keyInfo.isFile(), keyInfo.getOwnerName(), keyInfo.getTags());
+    s3ObjectChecksum = keyInfo.getS3ObjectChecksum();
+    if (keyInfo.getFileEncryptionInfo() != null) {
+      encryptionKeyName = keyInfo.getFileEncryptionInfo().getKeyName();
+    }
   }
 
   /**
@@ -226,20 +238,14 @@ public class OzoneKey {
     return encryptionKeyName;
   }
 
-  /**
-   * Constructs OzoneKey from OmKeyInfo.
-   *
-   */
+  @JsonIgnore
+  public S3ObjectChecksum getS3ObjectChecksum() {
+    return s3ObjectChecksum;
+  }
+
+  /** Constructs a key summary from OM. */
   public static OzoneKey fromKeyInfo(OmKeyInfo keyInfo) {
-    final OzoneKey key = new OzoneKey(keyInfo.getVolumeName(), keyInfo.getBucketName(),
-        keyInfo.getKeyName(), keyInfo.getDataSize(), keyInfo.getCreationTime(),
-        keyInfo.getModificationTime(), keyInfo.getReplicationConfig(),
-        keyInfo.getMetadata(), keyInfo.isFile(), keyInfo.getOwnerName(),
-        keyInfo.getTags());
-    if (keyInfo.getFileEncryptionInfo() != null) {
-      key.encryptionKeyName = keyInfo.getFileEncryptionInfo().getKeyName();
-    }
-    return key;
+    return new OzoneKey(keyInfo);
   }
 
 }

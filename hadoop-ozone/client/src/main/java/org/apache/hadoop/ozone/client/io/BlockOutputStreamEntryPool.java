@@ -47,6 +47,7 @@ import org.apache.hadoop.ozone.om.helpers.OmKeyLocationInfo;
 import org.apache.hadoop.ozone.om.helpers.OmKeyLocationInfoGroup;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
 import org.apache.hadoop.ozone.om.protocol.OzoneManagerProtocol;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.util.MetricUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -304,7 +305,7 @@ public class BlockOutputStreamEntryPool implements KeyMetadataAware {
    *               the actual length written by the stream entries.)
    * @throws IOException in case there is an I/O problem during communication.
    */
-  void commitKey(long offset) throws IOException {
+  void commitKey(long offset, S3ObjectChecksum checksum) throws IOException {
     if (keyArgs != null) {
       // in test, this could be null
       long length = getKeyLength();
@@ -320,6 +321,7 @@ public class BlockOutputStreamEntryPool implements KeyMetadataAware {
             omClient.commitMultipartUploadPart(buildKeyArgs(), openID);
         modificationTime = commitUploadPartInfo.getModificationTime();
       } else {
+        keyArgs.setS3ObjectChecksum(checksum);
         commitInfo = omClient.commitKey(buildKeyArgs(), openID);
         modificationTime = commitInfo.getModificationTime();
       }

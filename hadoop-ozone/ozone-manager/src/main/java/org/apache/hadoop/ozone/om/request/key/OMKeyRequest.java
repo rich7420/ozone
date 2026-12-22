@@ -1071,6 +1071,7 @@ public abstract class OMKeyRequest extends OMClientRequest {
       // Construct a new tags from KeyArgs
       // Clear the old one when the key is overwritten
       final OmKeyInfo.Builder builder = dbKeyInfo.toBuilder()
+          .setS3ObjectChecksum(null)
           .setDataSize(newSize)
           .setModificationTime(keyArgs.getModificationTime())
           .setReplicationConfig(replicationConfig)

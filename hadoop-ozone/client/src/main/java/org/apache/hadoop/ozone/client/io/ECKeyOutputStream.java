@@ -483,7 +483,7 @@ public final class ECKeyOutputStream extends KeyOutputStream
         for (CheckedRunnable<IOException> preCommit : preCommits) {
           preCommit.run();
         }
-        blockOutputStreamEntryPool.commitKey(offset);
+        blockOutputStreamEntryPool.commitKey(offset, getS3ObjectChecksum());
       }
     } catch (ExecutionException e) {
       Throwable cause = e.getCause();

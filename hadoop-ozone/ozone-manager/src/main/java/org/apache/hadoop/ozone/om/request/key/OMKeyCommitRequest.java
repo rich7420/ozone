@@ -68,6 +68,7 @@ import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyArgs
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyLocation;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMRequest;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.OMResponse;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.Type;
 import org.apache.hadoop.ozone.request.validation.RequestProcessingPhase;
 import org.apache.hadoop.ozone.security.acl.IAccessAuthorizer;
@@ -94,6 +95,18 @@ public class OMKeyCommitRequest extends OMKeyRequest {
     Objects.requireNonNull(commitKeyRequest, "commitKeyRequest == null");
 
     KeyArgs keyArgs = commitKeyRequest.getKeyArgs();
+
+    if (commitKeyRequest.hasS3ObjectChecksum()) {
+      if (!ozoneManager.getVersionManager().isAllowed(OzoneManagerVersion.S3_OBJECT_CHECKSUM)) {
+        throw new OMException("S3 object checksum support requires OM upgrade finalization",
+            OMException.ResultCodes.NOT_SUPPORTED_OPERATION_PRIOR_FINALIZATION);
+      }
+      if (!request.hasS3Authentication() || commitKeyRequest.getHsync() || commitKeyRequest.getRecovery()) {
+        throw new OMException("An S3 object checksum is only accepted on a final S3 key commit",
+            OMException.ResultCodes.INVALID_REQUEST);
+      }
+      validateS3ObjectChecksum(commitKeyRequest.getS3ObjectChecksum());
+    }
 
     if (keyArgs.hasExpectedDataGeneration()
         && keyArgs.getExpectedDataGeneration() != OzoneConsts.EXPECTED_GEN_CREATE_IF_ABSENT) {
@@ -130,6 +143,25 @@ public class OMKeyCommitRequest extends OMKeyRequest {
     return request.toBuilder()
         .setCommitKeyRequest(commitKeyRequest.toBuilder()
             .setKeyArgs(resolvedKeyArgs)).build();
+  }
+
+  private static void validateS3ObjectChecksum(S3ObjectChecksum checksum) throws OMException {
+    if (!checksum.hasAlgorithm()) {
+      throw new OMException("Missing or unknown S3 object checksum algorithm", OMException.ResultCodes.INVALID_REQUEST);
+    }
+    int digestLength = switch (checksum.getAlgorithm()) {
+    case CRC32, CRC32C -> 4;
+    case CRC64NVME -> 8;
+    case SHA1 -> 20;
+    case SHA256 -> 32;
+    };
+    if (checksum.getValue().size() != digestLength) {
+      throw new OMException("Invalid S3 object checksum digest length", OMException.ResultCodes.INVALID_REQUEST);
+    }
+  }
+
+  protected static S3ObjectChecksum getS3ObjectChecksum(CommitKeyRequest request) {
+    return request.hasS3ObjectChecksum() ? request.getS3ObjectChecksum() : null;
   }
 
   @Override
@@ -307,6 +339,7 @@ public class OMKeyCommitRequest extends OMKeyRequest {
       validateAtomicRewrite(keyToDelete, omKeyInfo, auditMap);
       // Set the UpdateID to current transactionLogIndex
       omKeyInfo = omKeyInfo.toBuilder()
+          .setS3ObjectChecksum(getS3ObjectChecksum(commitKeyRequest))
           .setExpectedDataGeneration(null)
           .addAllMetadata(KeyValueUtil.getFromProtobuf(
                 commitKeyArgs.getMetadataList()))

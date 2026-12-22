@@ -17,6 +17,7 @@
 
 package org.apache.hadoop.ozone.om.helpers;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.ByteString;
@@ -46,6 +47,7 @@ import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.FileChecksumProto;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyInfo;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyLocationList;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.protocolPB.OMPBHelper;
 import org.apache.hadoop.util.Time;
 import org.slf4j.Logger;
@@ -97,6 +99,7 @@ public final class OmKeyInfo extends WithParentObjectId
   private ReplicationConfig replicationConfig;
   private FileEncryptionInfo encInfo;
   private final FileChecksum fileChecksum;
+  private final S3ObjectChecksum s3ObjectChecksum;
 
   /**
    * Support OFS use-case to identify if the key is a file or a directory.
@@ -145,6 +148,7 @@ public final class OmKeyInfo extends WithParentObjectId
     this.encInfo = b.encInfo;
     this.acls = b.acls.build();
     this.fileChecksum = b.fileChecksum;
+    this.s3ObjectChecksum = b.s3ObjectChecksum;
     this.fileName = b.fileName;
     this.isFile = b.isFile;
     this.ownerName = b.ownerName;
@@ -490,6 +494,11 @@ public final class OmKeyInfo extends WithParentObjectId
     this.replicationConfig = repConfig;
   }
 
+  @JsonIgnore
+  public S3ObjectChecksum getS3ObjectChecksum() {
+    return s3ObjectChecksum;
+  }
+
   public FileChecksum getFileChecksum() {
     return fileChecksum;
   }
@@ -532,6 +541,7 @@ public final class OmKeyInfo extends WithParentObjectId
     // not persisted to DB. FileName will be the last element in path keyName.
     private String fileName;
     private FileChecksum fileChecksum;
+    private S3ObjectChecksum s3ObjectChecksum;
 
     private boolean isFile;
     private final MapBuilder<String, String> tags;
@@ -557,6 +567,7 @@ public final class OmKeyInfo extends WithParentObjectId
       this.encInfo = obj.encInfo;
       this.fileName = obj.fileName;
       this.fileChecksum = obj.fileChecksum;
+      this.s3ObjectChecksum = obj.s3ObjectChecksum;
       this.isFile = obj.isFile;
       this.expectedDataGeneration = obj.expectedDataGeneration;
       this.partIv = obj.partIv;
@@ -698,6 +709,11 @@ public final class OmKeyInfo extends WithParentObjectId
     @Override
     public Builder setParentObjectID(long parentID) {
       super.setParentObjectID(parentID);
+      return this;
+    }
+
+    public Builder setS3ObjectChecksum(S3ObjectChecksum checksum) {
+      this.s3ObjectChecksum = checksum;
       return this;
     }
 
@@ -868,6 +884,9 @@ public final class OmKeyInfo extends WithParentObjectId
         .setUpdateID(getUpdateID())
         .setParentID(getParentObjectID());
 
+    if (s3ObjectChecksum != null) {
+      kb.setS3ObjectChecksum(s3ObjectChecksum);
+    }
     FileChecksumProto fileChecksumProto = OMPBHelper.convert(fileChecksum);
     if (fileChecksumProto != null) {
       kb.setFileChecksum(fileChecksumProto);
@@ -929,6 +948,9 @@ public final class OmKeyInfo extends WithParentObjectId
     if (keyInfo.hasParentID()) {
       builder.setParentObjectID(keyInfo.getParentID());
     }
+    if (keyInfo.hasS3ObjectChecksum()) {
+      builder.setS3ObjectChecksum(keyInfo.getS3ObjectChecksum());
+    }
     if (keyInfo.hasFileChecksum()) {
       FileChecksum fileChecksum = OMPBHelper.convert(keyInfo.getFileChecksum());
       builder.setFileChecksum(fileChecksum);
@@ -983,6 +1005,7 @@ public final class OmKeyInfo extends WithParentObjectId
         replicationConfig.equals(omKeyInfo.replicationConfig) &&
         Objects.equals(getMetadata(), omKeyInfo.getMetadata()) &&
         Objects.equals(acls, omKeyInfo.acls) &&
+        Objects.equals(s3ObjectChecksum, omKeyInfo.s3ObjectChecksum) &&
         Objects.equals(getTags(), omKeyInfo.getTags()) &&
         getObjectID() == omKeyInfo.getObjectID();
 

@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.client.io.OzoneOutputStream;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.s3.AwsChunkedInputStream;
 import org.apache.hadoop.ozone.s3.MultiDigestInputStream;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
@@ -138,6 +139,10 @@ class S3ObjectWriteGuard implements AutoCloseable {
 
   public Map<String, String> getMetadata() {
     return ((OzoneOutputStream) outputStream).getMetadata();
+  }
+
+  void setS3ObjectChecksum(S3ObjectChecksum checksum) {
+    ((OzoneOutputStream) outputStream).setS3ObjectChecksum(checksum);
   }
 
   /** @return the signing key OM derived for chunk verification, or null. */

@@ -109,6 +109,7 @@ public final class SnapshotDiffValueParser {
         }
         break;
       case KeyInfo.FILECHECKSUM_FIELD_NUMBER:
+      case KeyInfo.S3OBJECTCHECKSUM_FIELD_NUMBER:
       case KeyInfo.ACLS_FIELD_NUMBER:
         updateDigestWithBytes(digest, fieldNumber, input.readBytes());
         break;

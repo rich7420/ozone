@@ -25,27 +25,43 @@ import java.util.zip.CRC32;
 import java.util.zip.CRC32C;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum.Algorithm;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
 
 /** Supported checksum trailers, or no trailer for a regular signed stream. */
 public enum TrailerHeader {
-  NONE("", 0),
-  CRC32("x-amz-checksum-crc32", 4),
-  CRC32C("x-amz-checksum-crc32c", 4),
-  CRC64NVME("x-amz-checksum-crc64nvme", 8),
-  SHA1("x-amz-checksum-sha1", 20),
-  SHA256("x-amz-checksum-sha256", 32);
+  NONE(null, "", 0),
+  CRC32(Algorithm.CRC32, "x-amz-checksum-crc32", 4),
+  CRC32C(Algorithm.CRC32C, "x-amz-checksum-crc32c", 4),
+  CRC64NVME(Algorithm.CRC64NVME, "x-amz-checksum-crc64nvme", 8),
+  SHA1(Algorithm.SHA1, "x-amz-checksum-sha1", 20),
+  SHA256(Algorithm.SHA256, "x-amz-checksum-sha256", 32);
 
+  private final Algorithm algorithm;
   private final String headerName;
   private final int checksumLength;
 
-  TrailerHeader(String headerName, int checksumLength) {
+  TrailerHeader(Algorithm algorithm, String headerName, int checksumLength) {
+    this.algorithm = algorithm;
     this.headerName = headerName;
     this.checksumLength = checksumLength;
   }
 
-  String getHeaderName() {
+  Algorithm getAlgorithm() {
+    return algorithm;
+  }
+
+  public static TrailerHeader forAlgorithm(Algorithm algorithm) {
+    for (TrailerHeader header : values()) {
+      if (header.algorithm == algorithm) {
+        return header;
+      }
+    }
+    return NONE;
+  }
+
+  public String getHeaderName() {
     return headerName;
   }
 

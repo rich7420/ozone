@@ -576,6 +576,7 @@ public class S3MultipartUploadCompleteRequest extends OMKeyRequest {
     // Retain enough information to recognize a retry after the multipart tables have been cleaned up.
     return builder.addMetadata(COMPLETED_UPLOAD_ID, keyArgs.getMultipartUploadID())
         .addMetadata(COMPLETED_UPLOAD_PARTS, completedPartsHash(partsList))
+        .setS3ObjectChecksum(null)
         .setUpdateID(trxnLogIndex).build();
   }
 

@@ -30,6 +30,7 @@ import org.apache.hadoop.ozone.OzoneAcl;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.audit.Auditable;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyArgs;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.security.GDPRSymmetricKey;
 
 /**
@@ -74,6 +75,7 @@ public final class OmKeyArgs extends WithMetadata implements Auditable {
   private final String expectedETag;
   private final String excludedETag;
   private final boolean derivedKeyPiggyBacking;
+  private final S3ObjectChecksum s3ObjectChecksum;
 
   private OmKeyArgs(Builder b) {
     super(b);
@@ -102,6 +104,11 @@ public final class OmKeyArgs extends WithMetadata implements Auditable {
     this.expectedETag = b.expectedETag;
     this.excludedETag = b.excludedETag;
     this.derivedKeyPiggyBacking = b.derivedKeyPiggyBacking;
+    this.s3ObjectChecksum = b.s3ObjectChecksum;
+  }
+
+  public S3ObjectChecksum getS3ObjectChecksum() {
+    return s3ObjectChecksum;
   }
 
   public boolean getIsMultipartKey() {
@@ -307,6 +314,7 @@ public final class OmKeyArgs extends WithMetadata implements Auditable {
     private String expectedETag;
     private String excludedETag;
     private boolean derivedKeyPiggyBacking;
+    private S3ObjectChecksum s3ObjectChecksum;
 
     public Builder() {
       this(AclListBuilder.empty());
@@ -356,11 +364,17 @@ public final class OmKeyArgs extends WithMetadata implements Auditable {
       this.expectedETag = obj.expectedETag;
       this.excludedETag = obj.excludedETag;
       this.derivedKeyPiggyBacking = obj.derivedKeyPiggyBacking;
+      this.s3ObjectChecksum = obj.s3ObjectChecksum;
       this.tags = MapBuilder.of(obj.tags);
       this.acls = AclListBuilder.of(obj.acls);
       this.listPrefix = obj.listPrefix;
       this.requireFileSystemLayout = obj.requireFileSystemLayout;
       this.requireFileSystemOptimized = obj.requireFileSystemOptimized;
+    }
+
+    public Builder setS3ObjectChecksum(S3ObjectChecksum checksum) {
+      this.s3ObjectChecksum = checksum;
+      return this;
     }
 
     public Builder setVolumeName(String volume) {

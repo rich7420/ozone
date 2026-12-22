@@ -28,6 +28,7 @@ import org.apache.hadoop.crypto.CryptoOutputStream;
 import org.apache.hadoop.fs.Syncable;
 import org.apache.hadoop.ozone.om.helpers.OmKeyCommitInfo;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.ratis.util.function.CheckedRunnable;
 
 /**
@@ -165,14 +166,19 @@ public class OzoneOutputStream extends ByteArrayStreamOutput
   }
 
   public void setPreCommits(List<CheckedRunnable<IOException>> preCommits) {
-    final KeyCommitOutput keyCommitOutput = getKeyCommitOutput();
-    if (keyCommitOutput != null) {
-      keyCommitOutput.setPreCommits(preCommits);
-      return;
+    requireKeyCommitOutput().setPreCommits(preCommits);
+  }
+
+  public void setS3ObjectChecksum(S3ObjectChecksum checksum) {
+    requireKeyCommitOutput().setS3ObjectChecksum(checksum);
+  }
+
+  private KeyCommitOutput requireKeyCommitOutput() {
+    KeyCommitOutput output = getKeyCommitOutput();
+    if (output == null) {
+      throw new IllegalStateException("Output stream is not backed by KeyCommitOutput: " + outputStream.getClass());
     }
-    throw new IllegalStateException(
-        "Output stream is not backed by KeyCommitOutput: " +
-            outputStream.getClass());
+    return output;
   }
 
   @Override

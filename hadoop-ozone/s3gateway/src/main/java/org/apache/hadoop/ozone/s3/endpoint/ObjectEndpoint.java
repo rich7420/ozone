@@ -55,6 +55,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import javax.ws.rs.Consumes;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -78,6 +79,7 @@ import org.apache.hadoop.fs.StreamCapabilities;
 import org.apache.hadoop.hdds.client.ECReplicationConfig;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
 import org.apache.hadoop.ozone.OzoneConsts;
+import org.apache.hadoop.ozone.OzoneManagerVersion;
 import org.apache.hadoop.ozone.audit.AuditLogger.PerformanceStringBuilder;
 import org.apache.hadoop.ozone.audit.S3GAction;
 import org.apache.hadoop.ozone.client.OzoneBucket;
@@ -95,6 +97,7 @@ import org.apache.hadoop.ozone.om.helpers.LifecycleExpirationInfo;
 import org.apache.hadoop.ozone.om.helpers.OmKeyCommitInfo;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartInfo;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartUploadCompleteInfo;
+import org.apache.hadoop.ozone.s3.AwsChunkedInputStream;
 import org.apache.hadoop.ozone.s3.HeaderPreprocessor;
 import org.apache.hadoop.ozone.s3.MultiDigestInputStream;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
@@ -236,14 +239,14 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       S3ContentSha256Type payloadType = S3ContentSha256Type.fromHeaderValue(amzContentSha256);
       boolean useDecodedLength = amzDecodedLength != null && payloadType.isStreaming();
       boolean isEmptyPayload = useDecodedLength ? Long.parseLong(amzDecodedLength) == 0 : length == 0;
+      boolean hasChecksumTrailer = payloadType == S3ContentSha256Type.STREAMING_UNSIGNED_PAYLOAD_TRAILER
+          || payloadType == S3ContentSha256Type.STREAMING_AWS4_HMAC_SHA256_PAYLOAD_TRAILER;
       if (canCreateDirectory &&
           isEmptyPayload &&
           StringUtils.endsWith(keyPath, "/")
       ) {
         context.setAction(S3GAction.CREATE_DIRECTORY);
-        if (payloadType == S3ContentSha256Type.STREAMING_UNSIGNED_PAYLOAD_TRAILER
-            || payloadType == S3ContentSha256Type.STREAMING_AWS4_HMAC_SHA256_PAYLOAD_TRAILER
-            || payloadType.isEcdsaSignedStreaming()) {
+        if (hasChecksumTrailer || payloadType.isEcdsaSignedStreaming()) {
           // Reject unsupported payloads and verify trailer framing and checksum without a chunk signing key.
           S3ChunkInputStreamInfo info = getS3ChunkInputStreamInfo(body, length, amzDecodedLength, keyPath, false);
           multiDigestInputStream = info.getMultiDigestInputStream();
@@ -272,6 +275,15 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       ServerSideEncryption.putAlgorithm(customMetadata, sseHeaders);
       Map<String, String> tags = getTaggingFromHeaders(getHeaders());
 
+      AwsChunkedInputStream checksumStream = hasChecksumTrailer
+          && OzoneManagerVersion.S3_OBJECT_CHECKSUM.isSupportedBy(getClientProtocol().getOmVersion())
+          ? (AwsChunkedInputStream) multiDigestInputStream.getWrappedStream() : null;
+      Consumer<S3ObjectWriteGuard> onKeyOpened = guard -> {
+        attachChunkValidator(chunkInputStreamInfo, keyPath, guard.getDerivedKey());
+        if (checksumStream != null) {
+          guard.addPreCommit(() -> guard.setS3ObjectChecksum(checksumStream.getVerifiedChecksum()));
+        }
+      };
       long putLength;
       final String md5Hash;
       final Optional<LifecycleExpirationInfo> lifecycleExpiration;
@@ -281,8 +293,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
             .put(bucket, keyPath, length, replicationConfig, getChunkSize(),
                 customMetadata, tags, multiDigestInputStream, getHeaders(),
                 signatureInfo.isSignPayload(), perf, writeConditions,
-                wantDerivedKey,
-                derivedKey -> attachChunkValidator(chunkInputStreamInfo, keyPath, derivedKey));
+                wantDerivedKey, onKeyOpened);
         md5Hash = keyWriteResult.getMd5Hash();
         putLength = keyWriteResult.getSize();
         lifecycleExpiration = keyWriteResult.getLifecycleExpiration();
@@ -297,7 +308,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
           long metadataLatencyNs =
               getMetrics().updatePutKeyMetadataStats(startNanos);
           perf.appendMetaLatencyNanos(metadataLatencyNs);
-          output.onKeyOpened(derivedKey -> attachChunkValidator(chunkInputStreamInfo, keyPath, derivedKey));
+          onKeyOpened.accept(output);
           putLength = output.copyFrom(multiDigestInputStream, getIOBufferSize(expectedLength));
           md5Hash = Hex.encodeHexString(
                   multiDigestInputStream.getMessageDigest(OzoneConsts.MD5_HASH).digest());
@@ -323,6 +334,9 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       ResponseBuilder responseBuilder = Response.ok()
           .header(HttpHeaders.ETAG, wrapInQuotes(md5Hash))
           .status(HttpStatus.SC_OK);
+      if (checksumStream != null) {
+        ObjectChecksum.addHeaders(responseBuilder, checksumStream.getVerifiedChecksum());
+      }
       addExpirationIfAny(responseBuilder, lifecycleExpiration);
       return ServerSideEncryption.withHeaders(responseBuilder.build(), sseHeaders);
     } catch (IOException | RuntimeException ex) {
@@ -472,6 +486,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
 
       responseBuilder.header(ACCEPT_RANGE_HEADER, RANGE_HEADER_SUPPORTED_UNIT);
       addEntityTagHeader(responseBuilder, keyDetails);
+      addChecksumHeaders(responseBuilder, keyDetails, rangeHeaderVal != null, partNumber);
       addStoredObjectHeaders(responseBuilder, keyDetails);
 
       addLastModifiedDate(responseBuilder, keyDetails);
@@ -488,6 +503,12 @@ public class ObjectEndpoint extends ObjectOperationHandler {
     } catch (IOException | RuntimeException ex) {
       getMetrics().updateGetKeyFailureStats(startNanos);
       throw ex;
+    }
+  }
+
+  private void addChecksumHeaders(ResponseBuilder response, OzoneKey key, boolean hasRange, int partNumber) {
+    if (!hasRange && partNumber == 0 && "ENABLED".equals(getHeaders().getHeaderString(S3Consts.X_AMZ_CHECKSUM_MODE))) {
+      ObjectChecksum.addHeaders(response, key.getS3ObjectChecksum());
     }
   }
 
@@ -685,13 +706,14 @@ public class ObjectEndpoint extends ObjectOperationHandler {
     S3KeyReadResult<OzoneKey> readResult;
     OzoneKey key;
     RangeHeader rangeHeader = null;
+    final int partNumber;
     try {
       if (S3Owner.hasBucketOwnershipVerificationConditions(getHeaders())) {
         OzoneBucket bucket = context.getBucket();
         S3Owner.verifyBucketOwnerCondition(getHeaders(), bucketName, bucket.getOwner());
       }
       String rangeHeaderVal = getHeaders().getHeaderString(RANGE_HEADER);
-      final int partNumber = parsePartNumber(rangeHeaderVal, keyPath);
+      partNumber = parsePartNumber(rangeHeaderVal, keyPath);
 
       // A partNumber is validated against the object's parts and yields the
       // metadata of that part; an out-of-range part throws InvalidPart.
@@ -755,6 +777,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
     response.header(STORAGE_CLASS_HEADER, s3StorageType.toString())
         .header(ACCEPT_RANGE_HEADER, RANGE_HEADER_SUPPORTED_UNIT);
     addEntityTagHeader(response, key);
+    addChecksumHeaders(response, key, rangeHeader != null, partNumber);
     addStoredObjectHeaders(response, key);
 
     addLastModifiedDate(response, key);

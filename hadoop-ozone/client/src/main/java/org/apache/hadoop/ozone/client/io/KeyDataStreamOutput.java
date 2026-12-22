@@ -48,6 +48,7 @@ import org.apache.hadoop.ozone.om.helpers.OmKeyLocationInfoGroup;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
 import org.apache.hadoop.ozone.om.helpers.OpenKeySession;
 import org.apache.hadoop.ozone.om.protocol.OzoneManagerProtocol;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.ratis.util.function.CheckedRunnable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,6 +81,12 @@ public class KeyDataStreamOutput extends AbstractDataStreamOutput
   private long clientID;
 
   private List<CheckedRunnable<IOException>> preCommits = Collections.emptyList();
+  private S3ObjectChecksum s3ObjectChecksum;
+
+  @Override
+  public void setS3ObjectChecksum(S3ObjectChecksum checksum) {
+    this.s3ObjectChecksum = checksum;
+  }
 
   @Override
   public void setPreCommits(@Nonnull List<CheckedRunnable<IOException>> preCommits) {
@@ -452,7 +459,7 @@ public class KeyDataStreamOutput extends AbstractDataStreamOutput
       for (CheckedRunnable<IOException> preCommit : preCommits) {
         preCommit.run();
       }
-      blockDataStreamOutputEntryPool.commitKey(offset);
+      blockDataStreamOutputEntryPool.commitKey(offset, s3ObjectChecksum);
     } finally {
       blockDataStreamOutputEntryPool.cleanup();
     }

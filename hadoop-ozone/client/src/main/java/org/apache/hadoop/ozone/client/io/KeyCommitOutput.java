@@ -21,6 +21,7 @@ import jakarta.annotation.Nonnull;
 import java.io.IOException;
 import java.util.List;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.ratis.util.function.CheckedRunnable;
 
 /**
@@ -30,6 +31,8 @@ interface KeyCommitOutput extends KeyMetadataAware {
 
   void setPreCommits(
       @Nonnull List<CheckedRunnable<IOException>> preCommits);
+
+  void setS3ObjectChecksum(S3ObjectChecksum checksum);
 
   OmMultipartCommitUploadPartInfo getCommitUploadPartInfo();
 }

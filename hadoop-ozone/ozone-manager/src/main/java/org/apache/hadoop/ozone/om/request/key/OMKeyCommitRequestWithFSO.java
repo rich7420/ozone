@@ -293,6 +293,7 @@ public class OMKeyCommitRequestWithFSO extends OMKeyCommitRequest {
     // Set the new metadata from the request and UpdateID to current
     // transactionLogIndex
     prepared.omKeyInfo = prepared.omKeyInfo.toBuilder()
+        .setS3ObjectChecksum(getS3ObjectChecksum(commitKeyRequest))
         .addAllMetadata(KeyValueUtil.getFromProtobuf(
             commitKeyArgs.getMetadataList()))
         .setDataSize(commitKeyArgs.getDataSize())

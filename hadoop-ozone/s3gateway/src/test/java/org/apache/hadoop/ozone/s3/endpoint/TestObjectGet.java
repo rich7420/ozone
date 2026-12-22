@@ -52,6 +52,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -80,6 +81,7 @@ import org.apache.hadoop.ozone.client.S3KeyReadResult;
 import org.apache.hadoop.ozone.client.io.OzoneInputStream;
 import org.apache.hadoop.ozone.client.protocol.ClientProtocol;
 import org.apache.hadoop.ozone.om.helpers.LifecycleExpirationInfo;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.s3.HeaderPreprocessor;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.util.RFC1123Util;
@@ -158,6 +160,25 @@ public class TestObjectGet {
 
     assertEquals("expiry-date=\"Fri, 27 Nov 2026 00:00:00 GMT\", rule-id=\"rule1\"",
         get(endpoint, BUCKET_NAME, KEY_NAME).getHeaderString(EXPIRATION_HEADER));
+  }
+
+  @Test
+  void testGetStoredChecksumRequiresChecksumMode() throws Exception {
+    OzoneKeyDetails key = spy(bucket.getKey(KEY_NAME));
+    when(key.getS3ObjectChecksum()).thenReturn(S3ObjectChecksum.newBuilder()
+        .setAlgorithm(S3ObjectChecksum.Algorithm.CRC32C).setValue(ByteString.copyFrom(new byte[4])).build());
+    OzoneClient client = spy(rest.getClient());
+    ClientProtocol proxy = spy(client.getProxy());
+    doReturn(proxy).when(client).getProxy();
+    doReturn(new S3KeyReadResult<>(key, null)).when(proxy).getS3KeyDetailsWithExpiration(BUCKET_NAME, KEY_NAME);
+    ObjectEndpoint endpoint = EndpointBuilder.newObjectEndpointBuilder()
+        .setClient(client)
+        .setHeaders(headers)
+        .build();
+    assertNull(get(endpoint, BUCKET_NAME, KEY_NAME).getHeaderString(S3Consts.X_AMZ_CHECKSUM_TYPE));
+
+    when(headers.getHeaderString(S3Consts.X_AMZ_CHECKSUM_MODE)).thenReturn("ENABLED");
+    assertEquals("AAAAAA==", get(endpoint, BUCKET_NAME, KEY_NAME).getHeaderString("x-amz-checksum-crc32c"));
   }
 
   @ParameterizedTest
