@@ -24,7 +24,7 @@ import java.util.Map;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
 import org.apache.hadoop.hdds.client.ReplicationType;
 import org.apache.hadoop.ozone.om.helpers.OmKeyInfo;
-import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
+import org.apache.hadoop.ozone.om.helpers.S3ObjectChecksum;
 
 /**
  * A class that encapsulates OzoneKey.

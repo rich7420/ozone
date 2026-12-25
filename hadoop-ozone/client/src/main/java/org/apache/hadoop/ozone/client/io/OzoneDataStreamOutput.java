@@ -29,7 +29,7 @@ import org.apache.hadoop.fs.Syncable;
 import org.apache.hadoop.hdds.scm.storage.ByteBufferStreamOutput;
 import org.apache.hadoop.ozone.om.helpers.OmKeyCommitInfo;
 import org.apache.hadoop.ozone.om.helpers.OmMultipartCommitUploadPartInfo;
-import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
+import org.apache.hadoop.ozone.om.helpers.S3ObjectChecksum;
 import org.apache.ratis.util.function.CheckedRunnable;
 
 /**

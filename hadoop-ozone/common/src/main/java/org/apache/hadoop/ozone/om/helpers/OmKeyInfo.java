@@ -17,7 +17,6 @@
 
 package org.apache.hadoop.ozone.om.helpers;
 
-import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.ByteString;
@@ -47,7 +46,6 @@ import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.FileChecksumProto;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyInfo;
 import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.KeyLocationList;
-import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
 import org.apache.hadoop.ozone.protocolPB.OMPBHelper;
 import org.apache.hadoop.util.Time;
 import org.slf4j.Logger;
@@ -494,7 +492,6 @@ public final class OmKeyInfo extends WithParentObjectId
     this.replicationConfig = repConfig;
   }
 
-  @JsonIgnore
   public S3ObjectChecksum getS3ObjectChecksum() {
     return s3ObjectChecksum;
   }
@@ -885,7 +882,7 @@ public final class OmKeyInfo extends WithParentObjectId
         .setParentID(getParentObjectID());
 
     if (s3ObjectChecksum != null) {
-      kb.setS3ObjectChecksum(s3ObjectChecksum);
+      kb.setS3ObjectChecksum(s3ObjectChecksum.getProtobuf());
     }
     FileChecksumProto fileChecksumProto = OMPBHelper.convert(fileChecksum);
     if (fileChecksumProto != null) {
@@ -949,7 +946,7 @@ public final class OmKeyInfo extends WithParentObjectId
       builder.setParentObjectID(keyInfo.getParentID());
     }
     if (keyInfo.hasS3ObjectChecksum()) {
-      builder.setS3ObjectChecksum(keyInfo.getS3ObjectChecksum());
+      builder.setS3ObjectChecksum(S3ObjectChecksum.getFromProtobuf(keyInfo.getS3ObjectChecksum()));
     }
     if (keyInfo.hasFileChecksum()) {
       FileChecksum fileChecksum = OMPBHelper.convert(keyInfo.getFileChecksum());

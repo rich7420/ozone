@@ -22,7 +22,7 @@ import javax.ws.rs.core.Response.ResponseBuilder;
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
 import javax.xml.bind.annotation.XmlElement;
-import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
+import org.apache.hadoop.ozone.om.helpers.S3ObjectChecksum;
 import org.apache.hadoop.ozone.s3.TrailerHeader;
 import org.apache.hadoop.ozone.s3.util.S3Consts;
 
@@ -38,7 +38,7 @@ public final class ObjectChecksum {
   }
 
   static ObjectChecksum from(S3ObjectChecksum checksum) {
-    if (checksum == null || !checksum.hasAlgorithm() || !checksum.hasValue()) {
+    if (checksum == null) {
       return null;
     }
     TrailerHeader trailer = TrailerHeader.forAlgorithm(checksum.getAlgorithm());
@@ -47,7 +47,7 @@ public final class ObjectChecksum {
     }
     ObjectChecksum result = new ObjectChecksum();
     result.trailer = trailer;
-    result.value = Base64.getEncoder().encodeToString(checksum.getValue().toByteArray());
+    result.value = Base64.getEncoder().encodeToString(checksum.getValue());
     return result;
   }
 

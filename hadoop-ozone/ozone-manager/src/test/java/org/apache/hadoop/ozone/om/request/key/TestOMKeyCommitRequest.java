@@ -147,7 +147,8 @@ public class TestOMKeyCommitRequest extends OMKeyRequestTests {
     request.getCommitKeyRequestBuilder().setS3ObjectChecksum(valid);
     OMKeyCommitRequest commit = getOmKeyCommitRequest(doPreExecute(request.build()));
     assertEquals(OK, commit.validateAndUpdateCache(ozoneManager, 100L).getOMResponse().getStatus());
-    assertEquals(valid, omMetadataManager.getKeyTable(getBucketLayout()).get(getOzonePathKey()).getS3ObjectChecksum());
+    assertEquals(valid,
+        omMetadataManager.getKeyTable(getBucketLayout()).get(getOzonePathKey()).getS3ObjectChecksum().getProtobuf());
   }
 
   @Test
@@ -161,7 +162,8 @@ public class TestOMKeyCommitRequest extends OMKeyRequestTests {
     assertEquals(OK, getOmKeyCommitRequest(doPreExecute(put.build()))
         .validateAndUpdateCache(ozoneManager, 100L).getOMResponse().getStatus());
     String dbKey = getOzonePathKey();
-    assertEquals(EMPTY_CRC32C, omMetadataManager.getKeyTable(getBucketLayout()).get(dbKey).getS3ObjectChecksum());
+    assertEquals(EMPTY_CRC32C,
+        omMetadataManager.getKeyTable(getBucketLayout()).get(dbKey).getS3ObjectChecksum().getProtobuf());
 
     clientID++;
     addKeyToOpenKeyTable(Collections.emptyList());

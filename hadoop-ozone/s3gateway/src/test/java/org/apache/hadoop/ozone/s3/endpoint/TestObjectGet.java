@@ -52,7 +52,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
-import com.google.protobuf.ByteString;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -81,7 +80,8 @@ import org.apache.hadoop.ozone.client.S3KeyReadResult;
 import org.apache.hadoop.ozone.client.io.OzoneInputStream;
 import org.apache.hadoop.ozone.client.protocol.ClientProtocol;
 import org.apache.hadoop.ozone.om.helpers.LifecycleExpirationInfo;
-import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
+import org.apache.hadoop.ozone.om.helpers.S3ObjectChecksum;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum.Algorithm;
 import org.apache.hadoop.ozone.s3.HeaderPreprocessor;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.util.RFC1123Util;
@@ -165,8 +165,7 @@ public class TestObjectGet {
   @Test
   void testGetStoredChecksumRequiresChecksumMode() throws Exception {
     OzoneKeyDetails key = spy(bucket.getKey(KEY_NAME));
-    when(key.getS3ObjectChecksum()).thenReturn(S3ObjectChecksum.newBuilder()
-        .setAlgorithm(S3ObjectChecksum.Algorithm.CRC32C).setValue(ByteString.copyFrom(new byte[4])).build());
+    when(key.getS3ObjectChecksum()).thenReturn(new S3ObjectChecksum(Algorithm.CRC32C, new byte[4]));
     OzoneClient client = spy(rest.getClient());
     ClientProtocol proxy = spy(client.getProxy());
     doReturn(proxy).when(client).getProxy();

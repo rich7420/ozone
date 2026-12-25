@@ -19,12 +19,11 @@ package org.apache.hadoop.ozone.s3;
 
 import static org.apache.hadoop.ozone.s3.util.S3Utils.eol;
 
-import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Locale;
 import java.util.Objects;
-import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos.S3ObjectChecksum;
+import org.apache.hadoop.ozone.om.helpers.S3ObjectChecksum;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
 
@@ -223,7 +222,7 @@ public abstract class AwsChunkedInputStream extends InputStream {
 
   /** @return the decoded checksum after successful trailer completion, or null before completion. */
   public byte[] getTrailerChecksum() {
-    return trailerChecksum == null ? null : trailerChecksum.getValue().toByteArray();
+    return trailerChecksum == null ? null : trailerChecksum.getValue();
   }
 
   public S3ObjectChecksum getVerifiedChecksum() {
@@ -283,9 +282,7 @@ public abstract class AwsChunkedInputStream extends InputStream {
       throw malformedTrailer("Unexpected data after trailer terminator");
     }
     payloadChecksum.verify(expected, keyPath);
-    trailerChecksum = S3ObjectChecksum.newBuilder()
-        .setAlgorithm(trailerHeader.getAlgorithm())
-        .setValue(ByteString.copyFrom(expected)).build();
+    trailerChecksum = new S3ObjectChecksum(trailerHeader.getAlgorithm(), expected);
   }
 
   /** Read a line of the trailer section. A declared trailer must be complete, so EOF fails as IncompleteBody. */
