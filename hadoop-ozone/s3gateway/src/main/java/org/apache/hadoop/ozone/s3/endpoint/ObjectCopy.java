@@ -105,14 +105,20 @@ final class ObjectCopy {
       final String volumeName = destinationBucket.getVolumeName();
       final OzoneKeyDetails sourceKeyDetails = endpoint.runWithS3ActionString(
           "GetObject", () -> endpoint.getClientProtocol().getKeyDetails(volumeName, sourceBucket, sourceKey));
-      // Metadata directive is read up front: a self-copy is legal when metadata
-      // is being replaced (x-amz-metadata-directive: REPLACE).
+      // A self-copy is legal only when it replaces the metadata (x-amz-metadata-directive: REPLACE)
+      // or specifies a storage class.
       final String metadataCopyDirective =
           endpoint.getHeaders().getHeaderString(CUSTOM_METADATA_COPY_DIRECTIVE_HEADER);
       final boolean replacingMetadata = CopyDirective.REPLACE.name().equals(metadataCopyDirective);
 
-      if (sourceBucket.equals(destBucket) && sourceKey.equals(destKey) && !replacingMetadata) {
-        return handleSelfCopy(sourceKeyDetails, copyHeader);
+      if (sourceBucket.equals(destBucket) && sourceKey.equals(destKey) && !replacingMetadata
+          && StringUtils.isEmpty(endpoint.getHeaders().getHeaderString(STORAGE_CLASS_HEADER))) {
+        OS3Exception ex = newError(S3ErrorTable.INVALID_REQUEST, copyHeader);
+        ex.setErrorMessage("This copy request is illegal because it is " +
+            "trying to copy an object to it self itself without changing " +
+            "the object's metadata, storage class, website redirect " +
+            "location or encryption attributes.");
+        throw ex;
       }
 
       String sourceKeyPath = sourceBucket + "/" + sourceKey;
@@ -159,28 +165,6 @@ final class ObjectCopy {
       // and MessageDigest#digest is never called.
       md5Digest.reset();
     }
-  }
-
-  private CopyObjectResponse handleSelfCopy(OzoneKeyDetails sourceKeyDetails, String copyHeader) {
-    String storageType = endpoint.getHeaders().getHeaderString(STORAGE_CLASS_HEADER);
-    boolean storageTypeDefault = StringUtils.isEmpty(storageType);
-    // Self-copy without a metadata replacement. AWS still allows it when a storage class is provided,
-    // so only the default-storage-type case is rejected.
-    if (storageTypeDefault) {
-      OS3Exception ex = newError(S3ErrorTable.INVALID_REQUEST, copyHeader);
-      ex.setErrorMessage("This copy request is illegal because it is " +
-          "trying to copy an object to it self itself without changing " +
-          "the object's metadata, storage class, website redirect " +
-          "location or encryption attributes.");
-      throw ex;
-    }
-    // TODO: Actually here we should change storage type, as ozone
-    // still does not support this just returning dummy response
-    // for now
-    CopyObjectResponse copyObjectResponse = new CopyObjectResponse();
-    copyObjectResponse.setETag(wrapInQuotes(sourceKeyDetails.getMetadata().get(OzoneConsts.ETAG)));
-    copyObjectResponse.setLastModified(Instant.ofEpochMilli(Time.now()));
-    return copyObjectResponse;
   }
 
   private Map<String, String> resolveTags(OzoneKeyDetails sourceKeyDetails) {

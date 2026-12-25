@@ -224,6 +224,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.Tagging;
 import software.amazon.awssdk.services.s3.model.Type;
@@ -2658,6 +2659,24 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
     ResponseBytes<GetObjectResponse> objectBytes = s3Client.getObjectAsBytes(
         b -> b.bucket(bucketName).key(key));
     assertEquals(content, objectBytes.asUtf8String());
+  }
+
+  @Test
+  public void testCopyObjectToSelfChangesStorageClass() {
+    final String bucketName = getBucketName();
+    final String key = getKeyName();
+    final String content = "bar";
+    s3Client.createBucket(b -> b.bucket(bucketName));
+    s3Client.putObject(b -> b.bucket(bucketName).key(key).storageClass(StorageClass.STANDARD)
+        .metadata(Collections.singletonMap("meta1", "v1")), RequestBody.fromString(content));
+
+    s3Client.copyObject(b -> b.sourceBucket(bucketName).sourceKey(key)
+        .destinationBucket(bucketName).destinationKey(key).storageClass(StorageClass.REDUCED_REDUNDANCY));
+
+    HeadObjectResponse head = s3Client.headObject(b -> b.bucket(bucketName).key(key));
+    assertEquals(StorageClass.REDUCED_REDUNDANCY, head.storageClass());
+    assertThat(head.metadata()).containsEntry("meta1", "v1");
+    assertEquals(content, s3Client.getObjectAsBytes(b -> b.bucket(bucketName).key(key)).asUtf8String());
   }
 
   @Test

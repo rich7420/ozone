@@ -823,6 +823,28 @@ class TestObjectPut {
   }
 
   @Test
+  void testCopyObjectToSelfChangesStorageClass() throws Exception {
+    MultivaluedMap<String, String> metadataHeaders = new MultivaluedHashMap<>();
+    metadataHeaders.putSingle(CUSTOM_METADATA_HEADER_PREFIX + "custom-key", "custom-value");
+    when(headers.getRequestHeaders()).thenReturn(metadataHeaders);
+    when(headers.getHeaderString(TAG_HEADER)).thenReturn("tag1=value1");
+    when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn("REDUCED_REDUNDANCY");
+    assertSucceeds(() -> putObject(CONTENT));
+    OzoneKeyDetails source = bucket.getKey(KEY_NAME);
+    assertEquals(RatisReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE), source.getReplicationConfig());
+
+    when(headers.getHeaderString(COPY_SOURCE_HEADER)).thenReturn(BUCKET_NAME + "/" + urlEncode(KEY_NAME));
+    when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn("STANDARD");
+    assertSucceeds(() -> putObject(CONTENT));
+
+    OzoneKeyDetails copied = assertKeyContent(bucket, KEY_NAME, CONTENT);
+    assertEquals(RatisReplicationConfig.getInstance(HddsProtos.ReplicationFactor.THREE),
+        copied.getReplicationConfig());
+    assertEquals(source.getMetadata(), copied.getMetadata());
+    assertEquals(source.getTags(), copied.getTags());
+  }
+
+  @Test
   void testCopyObjectToSelfWithoutMetadataReplaceRejected() throws Exception {
     // Seed the source object.
     assertSucceeds(() -> putObject(CONTENT));
