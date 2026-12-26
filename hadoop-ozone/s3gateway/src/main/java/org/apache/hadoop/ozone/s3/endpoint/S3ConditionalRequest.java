@@ -32,6 +32,7 @@ import javax.ws.rs.core.Response.Status;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.client.OzoneKey;
+import org.apache.hadoop.ozone.client.OzoneKeyDetails;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.util.S3Consts;
 import org.apache.hadoop.ozone.web.utils.OzoneUtils;
@@ -156,7 +157,7 @@ final class S3ConditionalRequest {
       throw ex;
     }
 
-    return new WriteConditions(trimmedIfNoneMatch, trimmedIfMatch);
+    return new WriteConditions(trimmedIfNoneMatch, trimmedIfMatch, null);
   }
 
   static DeleteCondition parseDeleteCondition(HttpHeaders headers, String keyPath)
@@ -243,10 +244,34 @@ final class S3ConditionalRequest {
   static final class WriteConditions {
     private final String ifNoneMatch;
     private final String ifMatch;
+    private final Long expectedGeneration;
 
-    private WriteConditions(String ifNoneMatch, String ifMatch) {
+    private WriteConditions(String ifNoneMatch, String ifMatch, Long expectedGeneration) {
       this.ifNoneMatch = ifNoneMatch;
       this.ifMatch = ifMatch;
+      this.expectedGeneration = expectedGeneration;
+    }
+
+    /**
+     * Evaluates these conditions on {@code key}, which is about to be rewritten from its own content.
+     *
+     * @return the condition that {@code key} is still the same when the write is committed
+     */
+    WriteConditions forRewriteOf(OzoneKeyDetails key) throws OS3Exception {
+      String currentETag = key.getMetadata().get(OzoneConsts.ETAG);
+      if ((ifMatch != null && !eTagMatches(ifMatch, currentETag))
+          || (ifNoneMatch != null && eTagMatches(ifNoneMatch, currentETag))) {
+        throw newError(PRECOND_FAILED, key.getName());
+      }
+      return new WriteConditions(null, null, key.getGeneration());
+    }
+
+    boolean hasExpectedGeneration() {
+      return expectedGeneration != null;
+    }
+
+    long getExpectedGeneration() {
+      return expectedGeneration;
     }
 
     boolean hasIfNoneMatch() {

@@ -1460,6 +1460,39 @@ abstract class OzoneRpcClientTests extends OzoneTestBase {
   }
 
   @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rewriteWithTagsFailsAfterTagChange(boolean datastream) throws IOException {
+    checkFeatureEnable(OzoneManagerVersion.ATOMIC_REWRITE_KEY);
+    OzoneBucket bucket = createBucket(BucketLayout.OBJECT_STORE);
+    OzoneKeyDetails original = createTestKey(bucket);
+    String keyName = original.getName();
+    Map<String, String> rewriteTags = singletonMap("tag", "rewrite");
+    byte[] rewriteContent = "rewrite".getBytes(UTF_8);
+
+    openForRewrite(bucket, original, rewriteContent, rewriteTags, datastream).close();
+    OzoneKeyDetails rewritten = assertKeyContent(bucket, keyName, rewriteContent);
+    assertEquals(rewriteTags, rewritten.getTags());
+
+    OutputStream out = openForRewrite(bucket, rewritten, "lost".getBytes(UTF_8), rewriteTags, datastream);
+    Map<String, String> changedTags = singletonMap("tag", "changed");
+    bucket.putObjectTagging(keyName, changedTags);
+    OMException e = assertThrows(OMException.class, out::close);
+    assertEquals(ATOMIC_WRITE_CONFLICT, e.getResult());
+    assertEquals(changedTags, assertKeyContent(bucket, keyName, rewriteContent).getTags());
+  }
+
+  private static OutputStream openForRewrite(OzoneBucket bucket, OzoneKeyDetails key, byte[] content,
+      Map<String, String> tags, boolean datastream) throws IOException {
+    ReplicationConfig replication = RatisReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE);
+    OutputStream out = datastream
+        ? bucket.rewriteStreamKey(key.getName(), content.length, key.getGeneration(), replication, key.getMetadata(),
+            tags)
+        : bucket.rewriteKey(key.getName(), content.length, key.getGeneration(), replication, key.getMetadata(), tags);
+    out.write(content);
+    return out;
+  }
+
+  @ParameterizedTest
   @EnumSource
   void rewriteRejectsNonPositiveGeneration(BucketLayout layout)
       throws IOException {

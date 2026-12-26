@@ -20,6 +20,7 @@ package org.apache.hadoop.ozone.s3.endpoint;
 import static org.apache.hadoop.hdds.protocol.proto.HddsProtos.ReplicationType.EC;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointBase.getMD5DigestInstance;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointBase.parseSourceHeader;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.CONDITIONAL_REQUEST_CONFLICT;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_ARGUMENT;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.PRECOND_FAILED;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.newError;
@@ -90,6 +91,8 @@ final class ObjectCopy {
     final String sourceBucket = copySource.bucket();
     final String sourceKey = copySource.key();
     String keyForError = sourceKey;
+    boolean rewritingSource = false;
+    final boolean selfCopy = sourceBucket.equals(destBucket) && sourceKey.equals(destKey);
     final MessageDigest md5Digest = getMD5DigestInstance();
 
     if (S3Owner.hasBucketOwnershipVerificationConditions(endpoint.getHeaders())) {
@@ -111,7 +114,7 @@ final class ObjectCopy {
           endpoint.getHeaders().getHeaderString(CUSTOM_METADATA_COPY_DIRECTIVE_HEADER);
       final boolean replacingMetadata = CopyDirective.REPLACE.name().equals(metadataCopyDirective);
 
-      if (sourceBucket.equals(destBucket) && sourceKey.equals(destKey) && !replacingMetadata
+      if (selfCopy && !replacingMetadata
           && StringUtils.isEmpty(endpoint.getHeaders().getHeaderString(STORAGE_CLASS_HEADER))) {
         OS3Exception ex = newError(S3ErrorTable.INVALID_REQUEST, copyHeader);
         ex.setErrorMessage("This copy request is illegal because it is " +
@@ -125,8 +128,11 @@ final class ObjectCopy {
       S3ConditionalRequest.evaluatePreconditions(endpoint.getHeaders(), sourceKeyPath,
           sourceKeyDetails, S3ConditionalRequest.PreconditionContext.COPY_SOURCE);
 
-      S3ConditionalRequest.WriteConditions writeConditions =
+      final S3ConditionalRequest.WriteConditions requestConditions =
           S3ConditionalRequest.parseWriteConditions(endpoint.getHeaders(), destKey);
+      // A self-copy must not overwrite a change made to the object after it was read above.
+      final S3ConditionalRequest.WriteConditions writeConditions =
+          selfCopy ? requestConditions.forRewriteOf(sourceKeyDetails) : requestConditions;
 
       long sourceKeyLen = sourceKeyDetails.getDataSize();
       Map<String, String> tags = resolveTags(sourceKeyDetails);
@@ -148,6 +154,7 @@ final class ObjectCopy {
           sourceDigestInputStream.on(false);
         }
         keyForError = destKey;
+        rewritingSource = selfCopy;
         final CopyResult copyResult = endpoint.runWithS3ActionString("PutObject", () ->
             copyKey(sourceDigestInputStream, reusedETag, sourceKeyLen,
                 replicationConfig, customMetadata, tags, writeConditions));
@@ -159,7 +166,7 @@ final class ObjectCopy {
         return copyObjectResponse;
       }
     } catch (OMException ex) {
-      throw translateOMException(ex, sourceBucket, keyForError);
+      throw translateOMException(ex, sourceBucket, keyForError, rewritingSource);
     } finally {
       // Reset the thread-local message digest instance in case of exception
       // and MessageDigest#digest is never called.
@@ -239,7 +246,13 @@ final class ObjectCopy {
     return copyResult;
   }
 
-  private OS3Exception translateOMException(OMException ex, String sourceBucket, String keyForError) {
+  private OS3Exception translateOMException(OMException ex, String sourceBucket, String keyForError,
+      boolean rewritingSource) {
+    if (rewritingSource && (ex.getResult() == ResultCodes.ATOMIC_WRITE_CONFLICT
+        || ex.getResult() == ResultCodes.KEY_NOT_FOUND)) {
+      // The object was changed or deleted after the copy had read it. OM reports either as KEY_NOT_FOUND at key open.
+      return newError(CONDITIONAL_REQUEST_CONFLICT, keyForError, ex);
+    }
     if (ex.getResult() == ResultCodes.KEY_NOT_FOUND) {
       return newError(S3ErrorTable.NO_SUCH_KEY, keyForError, ex);
     } else if (ex.getResult() == ResultCodes.BUCKET_NOT_FOUND) {

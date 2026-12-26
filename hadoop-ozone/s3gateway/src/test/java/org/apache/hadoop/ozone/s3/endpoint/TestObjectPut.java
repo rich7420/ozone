@@ -66,6 +66,7 @@ import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.anyMap;
 import static org.mockito.Mockito.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -79,6 +80,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -87,6 +89,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -113,7 +116,9 @@ import org.apache.hadoop.ozone.client.OzoneBucketStub;
 import org.apache.hadoop.ozone.client.OzoneClient;
 import org.apache.hadoop.ozone.client.OzoneKeyDetails;
 import org.apache.hadoop.ozone.client.OzoneVolume;
+import org.apache.hadoop.ozone.client.io.OzoneInputStream;
 import org.apache.hadoop.ozone.client.protocol.ClientProtocol;
+import org.apache.hadoop.ozone.om.exceptions.OMException;
 import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.helpers.LifecycleExpirationInfo;
 import org.apache.hadoop.ozone.s3.HeaderPreprocessor;
@@ -123,7 +128,9 @@ import org.apache.hadoop.ozone.s3.UnsignedChunksInputStream;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
 import org.apache.hadoop.ozone.s3.util.S3Consts;
+import org.apache.hadoop.ozone.s3.util.S3StorageType;
 import org.apache.http.HttpStatus;
+import org.apache.ratis.util.function.CheckedRunnable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -132,6 +139,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EmptySource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
@@ -822,8 +830,9 @@ class TestObjectPut {
         .doesNotContainKeys("custom-key-1", "custom-key-2");
   }
 
-  @Test
-  void testCopyObjectToSelfChangesStorageClass() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"STANDARD, false", "STANDARD, true", "STANDARD_IA, false", "STANDARD_IA, true"})
+  void testCopyObjectToSelfChangesStorageClass(String storageClass, boolean datastream) throws Exception {
     MultivaluedMap<String, String> metadataHeaders = new MultivaluedHashMap<>();
     metadataHeaders.putSingle(CUSTOM_METADATA_HEADER_PREFIX + "custom-key", "custom-value");
     when(headers.getRequestHeaders()).thenReturn(metadataHeaders);
@@ -834,14 +843,117 @@ class TestObjectPut {
     assertEquals(RatisReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE), source.getReplicationConfig());
 
     when(headers.getHeaderString(COPY_SOURCE_HEADER)).thenReturn(BUCKET_NAME + "/" + urlEncode(KEY_NAME));
-    when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn("STANDARD");
+    when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn(storageClass);
+    enableDatastream(datastream);
     assertSucceeds(() -> putObject(CONTENT));
 
     OzoneKeyDetails copied = assertKeyContent(bucket, KEY_NAME, CONTENT);
-    assertEquals(RatisReplicationConfig.getInstance(HddsProtos.ReplicationFactor.THREE),
-        copied.getReplicationConfig());
+    assertEquals(S3StorageType.valueOf(storageClass).getReplicationConfig(), copied.getReplicationConfig());
     assertEquals(source.getMetadata(), copied.getMetadata());
     assertEquals(source.getTags(), copied.getTags());
+  }
+
+  static Stream<Arguments> selfCopyConflicts() {
+    return Stream.of("PUT", "TAG", "DELETE").flatMap(change -> Stream.of(false, true).flatMap(afterOpen ->
+        Stream.of(false, true).flatMap(replaceMetadata -> Stream.of(false, true).map(datastream ->
+            Arguments.of(change, afterOpen, replaceMetadata, datastream)))));
+  }
+
+  @ParameterizedTest
+  @MethodSource("selfCopyConflicts")
+  void testCopyObjectToSelfKeepsConcurrentChange(String change, boolean afterOpen, boolean replaceMetadata,
+      boolean datastream) throws Exception {
+    assertSucceeds(() -> putObject(CONTENT));
+    Map<String, String> newTags = Collections.singletonMap("tag1", "new");
+    CheckedRunnable<IOException> concurrentChange = () -> {
+      switch (change) {
+      case "PUT":
+        try (OutputStream out = bucket.createKey(KEY_NAME, 3)) {
+          out.write("new".getBytes(StandardCharsets.UTF_8));
+        }
+        break;
+      case "TAG":
+        bucket.putObjectTagging(KEY_NAME, newTags);
+        break;
+      default:
+        bucket.deleteKey(KEY_NAME);
+      }
+    };
+    ClientProtocol protocol = spy(objectEndpoint.getClientProtocol());
+    doReturn(protocol).when(objectEndpoint).getClientProtocol();
+    doAnswer(invocation -> {
+      OzoneKeyDetails source = (OzoneKeyDetails) invocation.callRealMethod();
+      if (!afterOpen) {
+        concurrentChange.run();
+        return source;
+      }
+      // The source is first read after the destination key was opened.
+      OzoneKeyDetails details = spy(source);
+      doReturn(new OzoneInputStream(new FilterInputStream(source.getContent()) {
+        private boolean changed;
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+          if (!changed) {
+            changed = true;
+            concurrentChange.run();
+          }
+          return super.read(b, off, len);
+        }
+      })).when(details).getContent();
+      return details;
+    }).when(protocol).getKeyDetails(any(), any(), any());
+    when(headers.getHeaderString(COPY_SOURCE_HEADER)).thenReturn(BUCKET_NAME + "/" + urlEncode(KEY_NAME));
+    if (replaceMetadata) {
+      when(headers.getHeaderString(CUSTOM_METADATA_COPY_DIRECTIVE_HEADER)).thenReturn("REPLACE");
+    } else {
+      when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn("STANDARD");
+    }
+    enableDatastream(datastream);
+
+    assertErrorResponse(S3ErrorTable.CONDITIONAL_REQUEST_CONFLICT, () -> putObject(CONTENT));
+
+    if ("DELETE".equals(change)) {
+      assertThrows(OMException.class, () -> bucket.getKey(KEY_NAME));
+    } else {
+      OzoneKeyDetails current = assertKeyContent(bucket, KEY_NAME, "PUT".equals(change) ? "new" : CONTENT);
+      assertEquals("TAG".equals(change) ? newTags : Collections.emptyMap(), current.getTags());
+    }
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = MULTIPART_ETAG)
+  void testCopyObjectToSelfComputesETag(String sourceETag) throws Exception {
+    createSourceKeyWithETag(KEY_NAME, sourceETag);
+    when(headers.getHeaderString(COPY_SOURCE_HEADER)).thenReturn(BUCKET_NAME + "/" + urlEncode(KEY_NAME));
+    when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn("REDUCED_REDUNDANCY");
+
+    assertSucceeds(() -> putObject(CONTENT));
+
+    assertEquals(contentMd5Hex(), assertKeyContent(bucket, KEY_NAME, CONTENT).getMetadata().get(OzoneConsts.ETAG));
+  }
+
+  @Test
+  void testCopyObjectToSelfWithWriteConditions() throws Exception {
+    String etag = putObject(CONTENT).getHeaderString(HttpHeaders.ETAG);
+    when(headers.getHeaderString(COPY_SOURCE_HEADER)).thenReturn(BUCKET_NAME + "/" + urlEncode(KEY_NAME));
+    when(headers.getHeaderString(STORAGE_CLASS_HEADER)).thenReturn("REDUCED_REDUNDANCY");
+
+    for (String ifMatch : new String[] {etag, "*"}) {
+      when(headers.getHeaderString(S3Consts.IF_MATCH_HEADER)).thenReturn(ifMatch);
+      assertSucceeds(() -> putObject(CONTENT));
+    }
+    when(headers.getHeaderString(S3Consts.IF_MATCH_HEADER)).thenReturn("\"different-etag\"");
+    assertErrorResponse(S3ErrorTable.PRECOND_FAILED, () -> putObject(CONTENT));
+
+    when(headers.getHeaderString(S3Consts.IF_MATCH_HEADER)).thenReturn(null);
+    for (String ifNoneMatch : new String[] {etag, "*"}) {
+      when(headers.getHeaderString(S3Consts.IF_NONE_MATCH_HEADER)).thenReturn(ifNoneMatch);
+      assertErrorResponse(S3ErrorTable.PRECOND_FAILED, () -> putObject(CONTENT));
+    }
+    when(headers.getHeaderString(S3Consts.IF_NONE_MATCH_HEADER)).thenReturn("\"different-etag\"");
+    assertSucceeds(() -> putObject(CONTENT));
   }
 
   @Test
@@ -1537,6 +1649,12 @@ class TestObjectPut {
 
     assertThatThrownBy(() -> putObject(CONTENT)).isSameAs(failure);
     assertKeyContent(bucket, KEY_NAME, "previous");
+  }
+
+  private void enableDatastream(boolean enabled) {
+    objectEndpoint.init();
+    doReturn(enabled).when(objectEndpoint).isDatastreamEnabled();
+    doReturn(0L).when(objectEndpoint).getDatastreamMinLength();
   }
 
   private HttpHeaders newMockHttpHeaders() {
