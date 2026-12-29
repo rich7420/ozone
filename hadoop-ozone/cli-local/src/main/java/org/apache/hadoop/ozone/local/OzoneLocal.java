@@ -36,7 +36,9 @@ import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -56,8 +58,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.IExitCodeGenerator;
 import picocli.CommandLine.ITypeConverter;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
 
 /**
  * CLI entry point for local single-node Ozone.
@@ -67,7 +71,8 @@ import picocli.CommandLine.Option;
     versionProvider = HddsVersionProvider.class,
     mixinStandardHelpOptions = true,
     subcommands = {
-        OzoneLocal.RunCommand.class
+        OzoneLocal.RunCommand.class,
+        OzoneLocal.ExecCommand.class
     })
 public class OzoneLocal extends GenericCli {
 
@@ -86,6 +91,8 @@ public class OzoneLocal extends GenericCli {
   static final String ENV_ACCESS_KEY = "OZONE_LOCAL_ACCESS_KEY";
   static final String ENV_SECRET_KEY = "OZONE_LOCAL_SECRET_KEY";
   static final String ENV_SECRET_KEY_FILE = "OZONE_LOCAL_SECRET_KEY_FILE";
+  static final String ENV_MINIO_ROOT_USER = "MINIO_ROOT_USER";
+  static final String ENV_MINIO_ROOT_PASSWORD = "MINIO_ROOT_PASSWORD";
   static final String ENV_REGION = "OZONE_LOCAL_REGION";
   static final String ENV_S3_AUTH = "OZONE_LOCAL_S3_AUTH";
   static final String ENV_RECON_ENABLED = "OZONE_LOCAL_RECON_ENABLED";
@@ -313,8 +320,8 @@ public class OzoneLocal extends GenericCli {
     private Duration startupTimeout;
 
     @Option(names = "--bucket",
-        description = "Create an S3 bucket on startup (repeatable or comma-separated; defaults to "
-            + ENV_BUCKETS + ")")
+        description = "Create an S3 bucket on startup as <name>, <name>:obs, or <name>:fso "
+            + "(repeatable or comma-separated; defaults to " + ENV_BUCKETS + ")")
     private List<String> buckets;
 
     @Option(names = "--endpoint-file",
@@ -337,7 +344,7 @@ public class OzoneLocal extends GenericCli {
     }
 
     /** Wraps startup failures so {@link OzoneLocal#printError} can print the cause and then the hint. */
-    private void start(LocalOzoneRuntime runtime) throws Exception {
+    void start(LocalOzoneRuntime runtime) throws Exception {
       try {
         runtime.start();
       } catch (Exception ex) {
@@ -353,6 +360,7 @@ public class OzoneLocal extends GenericCli {
       out().println("Local Ozone is running from " + config.getDataDir());
       out().println("SCM RPC: " + HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getScmPort()));
       out().println("OM RPC: " + HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getOmPort()));
+      out().println("OFS URI: " + runtime.getOfsUri());
       if (config.isS3gEnabled()) {
         out().println("S3 endpoint: " + runtime.getS3Endpoint());
         String s3HealthEndpoint = runtime.getS3HealthEndpoint();
@@ -436,8 +444,8 @@ public class OzoneLocal extends GenericCli {
         throw new IllegalArgumentException("Option --bucket requires S3 Gateway to be enabled.");
       }
       Path resolvedEndpointFile = resolveEndpointFile();
-      boolean explicitAccessKey = s3gEnabled && (isOptionMatched("--access-key") || isEnvSet(ENV_ACCESS_KEY));
-      ResolvedSecret resolvedSecret = resolveSecretKey();
+      ResolvedCredential resolvedAccessKey = resolveAccessKey();
+      ResolvedCredential resolvedSecret = resolveSecretKey();
       if (s3gEnabled && !s3AuthEnabled && resolvedSecret.explicit) {
         throw new IllegalArgumentException(
             "Options --secret-key / --secret-key-file cannot be combined with --no-s3-auth.");
@@ -454,7 +462,7 @@ public class OzoneLocal extends GenericCli {
           .setS3gPort(s3gPort)
           .setS3gEnabled(s3gEnabled)
           .setS3AuthEnabled(s3AuthEnabled)
-          .setS3AccessKey(accessKey, explicitAccessKey)
+          .setS3AccessKey(resolvedAccessKey.value, resolvedAccessKey.explicit)
           .setS3SecretKey(resolvedSecret.value, resolvedSecret.explicit)
           .setS3Region(region)
           .setReconPort(reconPort)
@@ -467,21 +475,34 @@ public class OzoneLocal extends GenericCli {
           .build();
     }
 
-    private ResolvedSecret resolveSecretKey() {
+    private ResolvedCredential resolveAccessKey() {
+      if (isOptionMatched("--access-key") || isEnvSet(ENV_ACCESS_KEY)) {
+        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3AccessKey(accessKey), s3gEnabled);
+      }
+      if (s3gEnabled) {
+        String minioUser = envValue(ENV_MINIO_ROOT_USER);
+        if (minioUser != null && !minioUser.isEmpty()) {
+          return new ResolvedCredential(LocalOzoneClusterConfig.validateS3AccessKey(minioUser), true);
+        }
+      }
+      return new ResolvedCredential(accessKey, false);
+    }
+
+    private ResolvedCredential resolveSecretKey() {
       boolean cliSecret = isOptionMatched("--secret-key");
       boolean cliSecretFile = isOptionMatched("--secret-key-file");
       if (cliSecret && cliSecretFile) {
         throw new IllegalArgumentException("Specify only one of --secret-key or --secret-key-file.");
       }
       if (cliSecret) {
-        return new ResolvedSecret(LocalOzoneClusterConfig.validateS3SecretKey(secretKey), true);
+        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3SecretKey(secretKey), true);
       }
       if (cliSecretFile) {
-        return new ResolvedSecret(readSecretKeyFile(secretKeyFile, "--secret-key-file"), true);
+        return new ResolvedCredential(readSecretKeyFile(secretKeyFile, "--secret-key-file"), true);
       }
       if (!s3gEnabled || !s3AuthEnabled) {
         // Ignore inherited environment secret variables when S3G or local S3 auth is disabled.
-        return new ResolvedSecret(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
+        return new ResolvedCredential(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
       }
       String envSecret = envValue(ENV_SECRET_KEY);
       String envSecretFile = envValue(ENV_SECRET_KEY_FILE);
@@ -492,12 +513,16 @@ public class OzoneLocal extends GenericCli {
             "Specify only one of " + ENV_SECRET_KEY + " or " + ENV_SECRET_KEY_FILE + ".");
       }
       if (hasEnvSecret) {
-        return new ResolvedSecret(LocalOzoneClusterConfig.validateS3SecretKey(envSecret), true);
+        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3SecretKey(envSecret), true);
       }
       if (hasEnvSecretFile) {
-        return new ResolvedSecret(readSecretKeyFile(envSecretFile, ENV_SECRET_KEY_FILE), true);
+        return new ResolvedCredential(readSecretKeyFile(envSecretFile, ENV_SECRET_KEY_FILE), true);
       }
-      return new ResolvedSecret(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
+      String minioPassword = envValue(ENV_MINIO_ROOT_PASSWORD);
+      if (minioPassword != null && !minioPassword.isEmpty()) {
+        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3SecretKey(minioPassword), true);
+      }
+      return new ResolvedCredential(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
     }
 
     private static String readSecretKeyFile(String rawPath, String source) {
@@ -541,11 +566,11 @@ public class OzoneLocal extends GenericCli {
       return value != null && !value.isEmpty();
     }
 
-    private static final class ResolvedSecret {
+    private static final class ResolvedCredential {
       private final String value;
       private final boolean explicit;
 
-      private ResolvedSecret(String value, boolean explicit) {
+      private ResolvedCredential(String value, boolean explicit) {
         this.value = value;
         this.explicit = explicit;
       }
@@ -574,13 +599,17 @@ public class OzoneLocal extends GenericCli {
           if (trimmed.isEmpty()) {
             throw new IllegalArgumentException("Bucket name for " + source + " must not be empty.");
           }
+          LocalOzoneClusterConfig.BucketSpec spec = LocalOzoneClusterConfig.BucketSpec.parse(trimmed);
+          if (spec.getName().isEmpty()) {
+            throw new IllegalArgumentException("Bucket name for " + source + " must not be empty.");
+          }
           try {
-            OmUtils.validateBucketName(trimmed, true);
+            OmUtils.validateBucketName(spec.getName(), true);
           } catch (OMException ex) {
-            throw new IllegalArgumentException("Invalid bucket name '" + trimmed + "' for " + source
+            throw new IllegalArgumentException("Invalid bucket name '" + spec.getName() + "' for " + source
                 + ": " + ex.getMessage(), ex);
           }
-          validated.add(trimmed);
+          validated.add(spec.format());
         }
       }
       return validated;
@@ -709,6 +738,90 @@ public class OzoneLocal extends GenericCli {
     }
   }
 
+  @Command(name = "exec",
+      description = "Start a local Ozone cluster, run a command with runtime env vars, and shut down on exit")
+  static class ExecCommand extends RunCommand implements IExitCodeGenerator {
+
+    private static final long CHILD_TERMINATE_GRACE_SECONDS = 2L;
+
+    @Parameters(arity = "1..*", paramLabel = "COMMAND",
+        description = "Command and arguments to execute (use '--' before command flags)")
+    private List<String> command;
+
+    private int exitCode;
+
+    @Override
+    public Void call() throws Exception {
+      if (command == null || command.isEmpty() || command.get(0).isEmpty()) {
+        throw new IllegalArgumentException("Command to execute must not be empty.");
+      }
+      LocalOzoneClusterConfig config = resolveConfig();
+      try (LocalOzoneRuntime runtime = createRuntime(config, getOzoneConf());
+          PublishedEndpointFile publishedEndpointFile = new PublishedEndpointFile(config.getEndpointFile())) {
+        start(runtime);
+        publishedEndpointFile.publish(runtime, config);
+        Map<String, String> env = PublishedEndpointFile.buildRuntimeEnvironment(runtime, config);
+        exitCode = runChildCommand(command, env, runtime, publishedEndpointFile);
+      }
+      return null;
+    }
+
+    int runChildCommand(List<String> cmd, Map<String, String> env,
+        LocalOzoneRuntime runtime, PublishedEndpointFile publishedEndpointFile) throws Exception {
+      ProcessBuilder pb = new ProcessBuilder(cmd);
+      pb.environment().putAll(env);
+      pb.inheritIO();
+      Process process = pb.start();
+      Thread shutdownHook = new Thread(() -> {
+        destroyChildProcess(process);
+        try {
+          publishedEndpointFile.close();
+        } catch (Exception ex) {
+          LOG.warn("Failed to remove endpoint file", ex);
+        }
+        try {
+          runtime.close();
+        } catch (Exception ex) {
+          LOG.warn("Failed to close ozone local runtime", ex);
+        }
+      }, "ozone-local-exec-shutdown");
+      Runtime.getRuntime().addShutdownHook(shutdownHook);
+      try {
+        return process.waitFor();
+      } catch (InterruptedException ex) {
+        destroyChildProcess(process);
+        Thread.currentThread().interrupt();
+        throw ex;
+      } finally {
+        try {
+          Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException ignored) {
+          // JVM shutdown is already in progress.
+        }
+      }
+    }
+
+    private static void destroyChildProcess(Process process) {
+      if (process == null || !process.isAlive()) {
+        return;
+      }
+      process.destroy();
+      try {
+        if (!process.waitFor(CHILD_TERMINATE_GRACE_SECONDS, TimeUnit.SECONDS)) {
+          process.destroyForcibly();
+        }
+      } catch (InterruptedException ex) {
+        process.destroyForcibly();
+        Thread.currentThread().interrupt();
+      }
+    }
+
+    @Override
+    public int getExitCode() {
+      return exitCode;
+    }
+  }
+
   /**
    * Publishes runtime endpoints atomically with owner-only permissions and deletes only the file it created.
    */
@@ -823,24 +936,33 @@ public class OzoneLocal extends GenericCli {
       void run() throws IOException;
     }
 
-    static String renderContent(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) throws IOException {
-      StringBuilder builder = new StringBuilder();
-      appendEnv(builder, "DATA_DIR", config.getDataDir().toString());
-      appendEnv(builder, "SCM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getScmPort()));
-      appendEnv(builder, "OM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getOmPort()));
+    static Map<String, String> buildRuntimeEnvironment(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) {
+      Map<String, String> env = new LinkedHashMap<>();
+      env.put("DATA_DIR", config.getDataDir().toString());
+      env.put("SCM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getScmPort()));
+      env.put("OM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getOmPort()));
+      env.put("OFS_URI", runtime.getOfsUri());
       if (config.isS3gEnabled()) {
-        appendEnv(builder, "S3_ENDPOINT", runtime.getS3Endpoint());
-        appendEnv(builder, "AWS_ENDPOINT_URL_S3", runtime.getS3Endpoint());
+        env.put("S3_ENDPOINT", runtime.getS3Endpoint());
+        env.put("AWS_ENDPOINT_URL_S3", runtime.getS3Endpoint());
         String s3HealthEndpoint = runtime.getS3HealthEndpoint();
         if (s3HealthEndpoint != null && !s3HealthEndpoint.isEmpty()) {
-          appendEnv(builder, "S3_HEALTH_ENDPOINT", s3HealthEndpoint);
+          env.put("S3_HEALTH_ENDPOINT", s3HealthEndpoint);
         }
-        appendEnv(builder, "AWS_ACCESS_KEY_ID", config.getS3AccessKey());
-        appendEnv(builder, "AWS_SECRET_ACCESS_KEY", config.getS3SecretKey());
-        appendEnv(builder, "AWS_REGION", config.getS3Region());
+        env.put("AWS_ACCESS_KEY_ID", config.getS3AccessKey());
+        env.put("AWS_SECRET_ACCESS_KEY", config.getS3SecretKey());
+        env.put("AWS_REGION", config.getS3Region());
       }
       if (config.isReconEnabled()) {
-        appendEnv(builder, "RECON_ENDPOINT", runtime.getReconEndpoint());
+        env.put("RECON_ENDPOINT", runtime.getReconEndpoint());
+      }
+      return env;
+    }
+
+    static String renderContent(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) throws IOException {
+      StringBuilder builder = new StringBuilder();
+      for (Map.Entry<String, String> entry : buildRuntimeEnvironment(runtime, config).entrySet()) {
+        appendEnv(builder, entry.getKey(), entry.getValue());
       }
       return builder.toString();
     }

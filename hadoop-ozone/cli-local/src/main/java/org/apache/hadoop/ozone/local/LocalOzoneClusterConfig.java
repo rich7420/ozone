@@ -22,11 +22,11 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -104,6 +104,7 @@ public final class LocalOzoneClusterConfig {
   private final boolean ephemeral;
   private final DurabilityMode durabilityMode;
   private final Duration startupTimeout;
+  private final List<BucketSpec> bucketSpecs;
   private final List<String> buckets;
   private final Path endpointFile;
 
@@ -135,7 +136,12 @@ public final class LocalOzoneClusterConfig {
         : (ephemeral ? DurabilityMode.RELAXED : DurabilityMode.STANDARD);
     startupTimeout = Objects.requireNonNull(builder.startupTimeout,
         "startupTimeout");
-    buckets = normalizeBuckets(builder.buckets);
+    bucketSpecs = normalizeBucketSpecs(builder.buckets);
+    List<String> bucketNames = new ArrayList<>(bucketSpecs.size());
+    for (BucketSpec spec : bucketSpecs) {
+      bucketNames.add(spec.getName());
+    }
+    buckets = Collections.unmodifiableList(bucketNames);
     endpointFile = builder.endpointFile != null
         ? builder.endpointFile.toAbsolutePath().normalize() : null;
   }
@@ -166,15 +172,21 @@ public final class LocalOzoneClusterConfig {
     return region;
   }
 
-  private static List<String> normalizeBuckets(List<String> rawBuckets) {
+  private static List<BucketSpec> normalizeBucketSpecs(List<String> rawBuckets) {
     if (rawBuckets == null || rawBuckets.isEmpty()) {
       return Collections.emptyList();
     }
-    Set<String> deduplicated = new LinkedHashSet<>();
-    for (String bucket : rawBuckets) {
-      deduplicated.add(Objects.requireNonNull(bucket, "bucket").trim());
+    Map<String, BucketSpec> deduplicated = new LinkedHashMap<>();
+    for (String rawBucket : rawBuckets) {
+      BucketSpec spec = BucketSpec.parse(Objects.requireNonNull(rawBucket, "bucket"));
+      BucketSpec existing = deduplicated.putIfAbsent(spec.getName(), spec);
+      if (existing != null && existing.getLayout() != spec.getLayout()) {
+        throw new IllegalArgumentException("Conflicting layouts for --bucket '" + spec.getName()
+            + "': " + existing.getLayout().name().toLowerCase(Locale.ROOT)
+            + " vs " + spec.getLayout().name().toLowerCase(Locale.ROOT) + ".");
+      }
     }
-    return Collections.unmodifiableList(new ArrayList<>(deduplicated));
+    return Collections.unmodifiableList(new ArrayList<>(deduplicated.values()));
   }
 
   public Path getDataDir() {
@@ -301,10 +313,17 @@ public final class LocalOzoneClusterConfig {
   }
 
   /**
-   * Returns the deduplicated list of S3 buckets to create on startup.
+   * Returns the deduplicated list of S3 bucket names to create on startup.
    */
   public List<String> getBuckets() {
     return buckets;
+  }
+
+  /**
+   * Returns the deduplicated list of S3 bucket specifications (name and layout) to create on startup.
+   */
+  public List<BucketSpec> getBucketSpecs() {
+    return bucketSpecs;
   }
 
   /**
@@ -375,6 +394,98 @@ public final class LocalOzoneClusterConfig {
       }
       String normalized = value.trim().toUpperCase(Locale.ROOT);
       return valueOf(normalized);
+    }
+  }
+
+  /**
+   * Bucket layout selected for an initial local S3 bucket ({@code --bucket name[:obs|:fso]}).
+   */
+  public enum BucketLayoutMode {
+    /** Object Store (OBS) layout, default for S3 buckets. */
+    OBS,
+    /** File System Optimized (FSO) layout for dual S3 and {@code ofs://} access. */
+    FSO;
+
+    public static BucketLayoutMode fromString(String value) {
+      if (value == null) {
+        throw new IllegalArgumentException("Bucket layout must not be null.");
+      }
+      String normalized = value.trim().toUpperCase(Locale.ROOT);
+      return valueOf(normalized);
+    }
+  }
+
+  /**
+   * Parsed specification for an initial S3 bucket ({@code name}, {@code name:obs}, or {@code name:fso}).
+   */
+  public static final class BucketSpec {
+    private final String name;
+    private final BucketLayoutMode layout;
+
+    BucketSpec(String name, BucketLayoutMode layout) {
+      this.name = Objects.requireNonNull(name, "name");
+      this.layout = Objects.requireNonNull(layout, "layout");
+    }
+
+    public static BucketSpec parse(String raw) {
+      Objects.requireNonNull(raw, "bucket");
+      String trimmed = raw.trim();
+      int colon = trimmed.indexOf(':');
+      if (colon < 0) {
+        return new BucketSpec(trimmed, BucketLayoutMode.OBS);
+      }
+      if (trimmed.indexOf(':', colon + 1) >= 0) {
+        throw new IllegalArgumentException("Invalid bucket spec '" + trimmed
+            + "'. Expected <name>, <name>:obs, or <name>:fso.");
+      }
+      String name = trimmed.substring(0, colon).trim();
+      String layoutToken = trimmed.substring(colon + 1).trim();
+      if (layoutToken.isEmpty()) {
+        throw new IllegalArgumentException("Invalid bucket spec '" + trimmed
+            + "'. Expected layout 'obs' or 'fso' after ':'.");
+      }
+      BucketLayoutMode layout;
+      try {
+        layout = BucketLayoutMode.fromString(layoutToken);
+      } catch (IllegalArgumentException ex) {
+        throw new IllegalArgumentException("Invalid bucket layout '" + layoutToken
+            + "' in '" + trimmed + "'. Expected 'obs' or 'fso'.", ex);
+      }
+      return new BucketSpec(name, layout);
+    }
+
+    public String getName() {
+      return name;
+    }
+
+    public BucketLayoutMode getLayout() {
+      return layout;
+    }
+
+    public String format() {
+      return layout == BucketLayoutMode.OBS ? name : name + ":" + layout.name().toLowerCase(Locale.ROOT);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      }
+      if (!(obj instanceof BucketSpec)) {
+        return false;
+      }
+      BucketSpec other = (BucketSpec) obj;
+      return name.equals(other.name) && layout == other.layout;
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(name, layout);
+    }
+
+    @Override
+    public String toString() {
+      return format();
     }
   }
 

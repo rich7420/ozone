@@ -17,6 +17,8 @@
 
 package org.apache.hadoop.ozone.local;
 
+import org.apache.hadoop.hdds.HddsUtils;
+
 /**
  * Runtime contract for local Ozone cluster commands.
  */
@@ -56,6 +58,16 @@ public interface LocalOzoneRuntime extends AutoCloseable {
    * @return OM port
    */
   int getOmPort();
+
+  /**
+   * Returns the Rooted Ozone FileSystem ({@code ofs://}) URI rooted at the S3 volume ({@code /s3v})
+   * for dual-protocol S3 and filesystem access to FSO buckets.
+   *
+   * @return OFS URI for {@code /s3v}
+   */
+  default String getOfsUri() {
+    return "ofs://" + HddsUtils.getHostPortString(getDisplayHost(), getOmPort()) + "/s3v";
+  }
 
   /**
    * Returns the S3 Gateway HTTP port for this local runtime.

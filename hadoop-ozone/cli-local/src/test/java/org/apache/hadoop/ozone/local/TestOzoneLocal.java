@@ -40,6 +40,8 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hdds.cli.GenericCli;
@@ -367,6 +369,132 @@ class TestOzoneLocal {
   }
 
   @Test
+  void resolveConfigSupportsMinioEnvFallbackWithOzonePrecedence() {
+    OzoneLocal.RunCommand minioEnv = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        if (OzoneLocal.ENV_MINIO_ROOT_USER.equals(name)) {
+          return "minioadmin";
+        }
+        if (OzoneLocal.ENV_MINIO_ROOT_PASSWORD.equals(name)) {
+          return "miniosecret123";
+        }
+        return null;
+      }
+    };
+    new CommandLine(minioEnv).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    LocalOzoneClusterConfig fromMinio = minioEnv.resolveConfig();
+    assertEquals("minioadmin", fromMinio.getS3AccessKey());
+    assertEquals("miniosecret123", fromMinio.getS3SecretKey());
+    assertTrue(fromMinio.isS3SecretKeyExplicit());
+
+    OzoneLocal.RunCommand ozoneOverridesMinio = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        if (OzoneLocal.ENV_MINIO_ROOT_USER.equals(name)) {
+          return "minioadmin";
+        }
+        if (OzoneLocal.ENV_MINIO_ROOT_PASSWORD.equals(name)) {
+          return "miniosecret123";
+        }
+        if (OzoneLocal.ENV_SECRET_KEY.equals(name)) {
+          return "ozone-secret-wins";
+        }
+        return null;
+      }
+    };
+    new CommandLine(ozoneOverridesMinio).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--access-key", "cli-user");
+    LocalOzoneClusterConfig overridden = ozoneOverridesMinio.resolveConfig();
+    assertEquals("cli-user", overridden.getS3AccessKey());
+    assertEquals("ozone-secret-wins", overridden.getS3SecretKey());
+
+    OzoneLocal.RunCommand noAuthIgnoresMinioSecret = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_MINIO_ROOT_PASSWORD.equals(name) ? "miniosecret123" : null;
+      }
+    };
+    new CommandLine(noAuthIgnoresMinioSecret).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--no-s3-auth");
+    assertFalse(noAuthIgnoresMinioSecret.resolveConfig().isS3AuthEnabled());
+  }
+
+  @Test
+  void resolveConfigParsesBucketLayoutSpecsAndRejectsConflicts() {
+    LocalOzoneClusterConfig config = resolve("--bucket", "warehouse:fso,raw:obs,plain,raw");
+    assertEquals(Arrays.asList("warehouse", "raw", "plain"), config.getBuckets());
+    assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.FSO, config.getBucketSpecs().get(0).getLayout());
+    assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.OBS, config.getBucketSpecs().get(1).getLayout());
+    assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.OBS, config.getBucketSpecs().get(2).getLayout());
+
+    assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data:obs", "--bucket", "data:fso"));
+    assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data:legacy"));
+    assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data:"));
+  }
+
+  @Test
+  void execCommandRunsChildWithRuntimeEnvPropagatesExitCodeAndClosesRuntime(@TempDir Path tempDir) {
+    StubRuntime runtime = new StubRuntime("127.0.0.1", 9860, 9862, "http://127.0.0.1:9878");
+    runtime.s3HealthEndpoint = "http://127.0.0.1:9878/-/ready";
+    AtomicReference<List<String>> capturedCmd = new AtomicReference<>();
+    AtomicReference<Map<String, String>> capturedEnv = new AtomicReference<>();
+    OzoneLocal.ExecCommand execCommand = new OzoneLocal.ExecCommand() {
+      @Override
+      LocalOzoneRuntime createRuntime(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration) {
+        return runtime;
+      }
+
+      @Override
+      int runChildCommand(List<String> cmd, Map<String, String> env,
+          LocalOzoneRuntime activeRuntime, OzoneLocal.PublishedEndpointFile publishedEndpointFile) {
+        capturedCmd.set(cmd);
+        capturedEnv.set(env);
+        return 7;
+      }
+    };
+    CommandLine cli = new CommandLine(execCommand).setDefaultValueProvider(new RunCommandFallbackDefaults());
+    CommandResult result = execute(cli,
+        "--data-dir", tempDir.resolve("exec-data").toString(),
+        "--bucket", "warehouse:fso",
+        "--", "pytest", "-q");
+
+    assertEquals(7, result.exitCode);
+    assertEquals("", result.out, "exec must not pollute child stdout with interactive summary");
+    assertTrue(runtime.started);
+    assertTrue(runtime.closed);
+    assertEquals(Arrays.asList("pytest", "-q"), capturedCmd.get());
+    assertEquals("http://127.0.0.1:9878", capturedEnv.get().get("S3_ENDPOINT"));
+    assertEquals("http://127.0.0.1:9878", capturedEnv.get().get("AWS_ENDPOINT_URL_S3"));
+    assertEquals("http://127.0.0.1:9878/-/ready", capturedEnv.get().get("S3_HEALTH_ENDPOINT"));
+    assertEquals("ofs://127.0.0.1:9862/s3v", capturedEnv.get().get("OFS_URI"));
+    assertEquals("127.0.0.1:9862", capturedEnv.get().get("OM_RPC"));
+    assertEquals("127.0.0.1:9860", capturedEnv.get().get("SCM_RPC"));
+  }
+
+  @Test
+  void execCommandSpawnsRealChildProcessAndForwardsExitCode(@TempDir Path tempDir) throws Exception {
+    StubRuntime runtime = new StubRuntime("127.0.0.1", 9860, 9862, "http://127.0.0.1:9878");
+    runtime.s3HealthEndpoint = "http://127.0.0.1:9878/-/ready";
+    Path markerFile = tempDir.resolve("child-env.txt");
+    OzoneLocal.ExecCommand execCommand = new OzoneLocal.ExecCommand() {
+      @Override
+      LocalOzoneRuntime createRuntime(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration) {
+        return runtime;
+      }
+    };
+    CommandLine cli = new CommandLine(execCommand).setDefaultValueProvider(new RunCommandFallbackDefaults());
+    CommandResult result = execute(cli,
+        "--data-dir", tempDir.resolve("exec-real").toString(),
+        "--", "/bin/sh", "-c",
+        "printf '%s|%s' \"$S3_ENDPOINT\" \"$OFS_URI\" > \"" + markerFile + "\"; exit 3");
+
+    assertEquals(3, result.exitCode);
+    assertTrue(runtime.closed);
+    assertEquals("http://127.0.0.1:9878|ofs://127.0.0.1:9862/s3v", Files.readString(markerFile, UTF_8));
+  }
+
+  @Test
   void resolveConfigResolvesDurabilityModeDefaultsAndOverrides() {
     assertEquals(LocalOzoneClusterConfig.DurabilityMode.STANDARD, resolve().getDurabilityMode());
     assertEquals(LocalOzoneClusterConfig.DurabilityMode.RELAXED, resolve("--ephemeral").getDurabilityMode());
@@ -542,6 +670,7 @@ class TestOzoneLocal {
     assertTrue(content.contains("AWS_REGION=" + LocalOzoneClusterConfig.LOCAL_S3_REGION + "\n"), content);
     assertTrue(content.contains("SCM_RPC=127.0.0.1:9860\n"), content);
     assertTrue(content.contains("OM_RPC=127.0.0.1:9862\n"), content);
+    assertTrue(content.contains("OFS_URI=ofs://127.0.0.1:9862/s3v\n"), content);
     assertTrue(content.contains("RECON_ENDPOINT=http://127.0.0.1:9888\n"), content);
     if (observedPerms.get() != null) {
       assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), observedPerms.get());

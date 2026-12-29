@@ -204,6 +204,7 @@ import org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfigurati
 import org.apache.hadoop.ozone.container.replication.ReplicationServer;
 import org.apache.hadoop.ozone.om.OMStorage;
 import org.apache.hadoop.ozone.om.OzoneManager;
+import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.protocolPB.OmTransportFactory;
 import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
@@ -404,6 +405,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   interface BucketProvisioner {
     void ensureBucket(InetSocketAddress s3Address, String displayHost, String bucket, Duration timeout)
         throws IOException;
+
+    default void ensureBucket(InetSocketAddress s3Address, String displayHost,
+        LocalOzoneClusterConfig.BucketSpec bucketSpec, Duration timeout) throws IOException {
+      ensureBucket(s3Address, displayHost, bucketSpec.getName(), timeout);
+    }
   }
 
   @Override
@@ -563,6 +569,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   /** Returns the bound S3 Gateway webadmin HTTP address, or null when webadmin is disabled or stopped. */
   InetSocketAddress getS3WebAdminBoundAddress() {
     return s3Gateway != null ? s3Gateway.getWebAdminHttpAddress() : null;
+  }
+
+  /** Returns the OM bucket layout for a bucket under {@code /s3v}. */
+  BucketLayout getS3BucketLayout(String bucketName) throws IOException {
+    return om.getBucketInfo("s3v", bucketName).getBucketLayout();
   }
 
   @Override
@@ -1541,7 +1552,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   void provisionInitialBuckets(long startupStartNanos, Duration startupTimeout) throws IOException {
-    List<String> buckets = config.getBuckets();
+    List<LocalOzoneClusterConfig.BucketSpec> buckets = config.getBucketSpecs();
     if (buckets.isEmpty()) {
       return;
     }
@@ -1549,11 +1560,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (s3Address == null || s3Address.getPort() <= 0) {
       throw new IOException("Cannot provision S3 buckets because the local S3 Gateway is not bound.");
     }
-    for (String bucket : buckets) {
+    for (LocalOzoneClusterConfig.BucketSpec bucket : buckets) {
       Duration remaining = remainingTimeout(startupStartNanos, startupTimeout);
       if (remaining.isZero() || remaining.isNegative()) {
         throw new IOException("Timed out after " + startupTimeout
-            + " before provisioning S3 bucket '" + bucket + "'.");
+            + " before provisioning S3 bucket '" + bucket.getName() + "'.");
       }
       bucketProvisioner.ensureBucket(s3Address, getDisplayHost(), bucket, remaining);
     }
@@ -1684,18 +1695,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void validateBuckets() throws IOException {
-    List<String> buckets = config.getBuckets();
+    List<LocalOzoneClusterConfig.BucketSpec> buckets = config.getBucketSpecs();
     if (buckets.isEmpty()) {
       return;
     }
     if (!config.isS3gEnabled()) {
       throw new IOException("Initial --bucket provisioning requires S3 Gateway to be enabled.");
     }
-    for (String bucket : buckets) {
-      if (bucket.isEmpty()) {
+    for (LocalOzoneClusterConfig.BucketSpec bucket : buckets) {
+      if (bucket.getName().isEmpty()) {
         throw new IOException("Initial --bucket name must not be empty.");
       }
-      OmUtils.validateBucketName(bucket, true);
+      OmUtils.validateBucketName(bucket.getName(), true);
     }
   }
 

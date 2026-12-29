@@ -49,6 +49,7 @@ import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.conf.StorageUnit;
 import org.apache.hadoop.ozone.ClientConfigForTesting;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
+import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.s3.S3GatewayConfigKeys;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -115,6 +116,28 @@ class TestLocalOzoneS3 {
         assertEquals(region, s3.headBucket(b -> b.bucket("auth-smoke")).bucketRegion());
         assertEquals(region, s3.getBucketLocation(b -> b.bucket("auth-smoke")).locationConstraintAsString());
         assertEquals(null, s3.getBucketVersioning(b -> b.bucket("auth-smoke")).status());
+
+        // Truthful absent-state bucket configuration discovery responses (Terraform / rclone / AWS SDKs).
+        S3Exception corsEx = assertThrows(S3Exception.class,
+            () -> s3.getBucketCors(b -> b.bucket("auth-smoke")));
+        assertEquals(404, corsEx.statusCode());
+        assertEquals("NoSuchCORSConfiguration", corsEx.awsErrorDetails().errorCode());
+        S3Exception policyEx = assertThrows(S3Exception.class,
+            () -> s3.getBucketPolicy(b -> b.bucket("auth-smoke")));
+        assertEquals(404, policyEx.statusCode());
+        assertEquals("NoSuchBucketPolicy", policyEx.awsErrorDetails().errorCode());
+        S3Exception ownershipEx = assertThrows(S3Exception.class,
+            () -> s3.getBucketOwnershipControls(b -> b.bucket("auth-smoke")));
+        assertEquals(404, ownershipEx.statusCode());
+        assertEquals("OwnershipControlsNotFoundError", ownershipEx.awsErrorDetails().errorCode());
+        S3Exception pabEx = assertThrows(S3Exception.class,
+            () -> s3.getPublicAccessBlock(b -> b.bucket("auth-smoke")));
+        assertEquals(404, pabEx.statusCode());
+        assertEquals("NoSuchPublicAccessBlockConfiguration", pabEx.awsErrorDetails().errorCode());
+        var notif = s3.getBucketNotificationConfiguration(b -> b.bucket("auth-smoke"));
+        assertTrue(notif.topicConfigurations().isEmpty());
+        assertTrue(notif.queueConfigurations().isEmpty());
+        assertTrue(notif.lambdaFunctionConfigurations().isEmpty());
 
         // Streamed InputStream triggers AWS SDK v2 signed chunked upload (STREAMING-AWS4-HMAC-SHA256-PAYLOAD*).
         byte[] streamedBytes = "streamed-payload-original".getBytes(UTF_8);
@@ -282,10 +305,16 @@ class TestLocalOzoneS3 {
         .setS3AccessKey("alice")
         .setS3SecretKey("secretA-initial")
         .addBucket("app-data")
-        .addBucket("app-logs")
+        .addBucket("app-logs:obs")
+        .addBucket("warehouse:fso")
         .build();
     try (LocalOzoneCluster cluster = new LocalOzoneCluster(initialConfig, webAdminConf)) {
       cluster.start();
+
+      assertEquals(BucketLayout.OBJECT_STORE, cluster.getS3BucketLayout("app-data"));
+      assertEquals(BucketLayout.OBJECT_STORE, cluster.getS3BucketLayout("app-logs"));
+      assertEquals(BucketLayout.FILE_SYSTEM_OPTIMIZED, cluster.getS3BucketLayout("warehouse"));
+      assertEquals("ofs://127.0.0.1:" + cluster.getOmPort() + "/s3v", cluster.getOfsUri());
 
       String healthUrl = cluster.getS3HealthEndpoint();
       assertEquals(cluster.getS3Endpoint() + "/-/ready", healthUrl);
@@ -310,9 +339,10 @@ class TestLocalOzoneS3 {
         List<String> names = client.listBuckets().buckets().stream()
             .map(b -> b.name())
             .collect(Collectors.toList());
-        assertTrue(names.containsAll(Arrays.asList("app-data", "app-logs")), names.toString());
+        assertTrue(names.containsAll(Arrays.asList("app-data", "app-logs", "warehouse")), names.toString());
         client.headBucket(b -> b.bucket("app-data").expectedBucketOwner("alice"));
         client.putObject(b -> b.bucket("app-data").key("persisted.txt"), RequestBody.fromString("kept"));
+        client.putObject(b -> b.bucket("warehouse").key("tables/part-000.parquet"), RequestBody.fromString("fso-ok"));
       }
     }
 
@@ -321,6 +351,7 @@ class TestLocalOzoneS3 {
         .setS3AccessKey("alice")
         .setS3SecretKey("secretB-rotated")
         .addBucket("app-data")
+        .addBucket("warehouse:fso")
         .addBucket("app-metrics")
         .build();
     try (LocalOzoneCluster restarted = new LocalOzoneCluster(rotatedConfig, conf)) {
@@ -338,9 +369,12 @@ class TestLocalOzoneS3 {
         List<String> names = client.listBuckets().buckets().stream()
             .map(b -> b.name())
             .collect(Collectors.toList());
-        assertTrue(names.containsAll(Arrays.asList("app-data", "app-logs", "app-metrics")), names.toString());
+        assertTrue(names.containsAll(Arrays.asList("app-data", "app-logs", "warehouse", "app-metrics")),
+            names.toString());
         assertEquals("kept",
             client.getObjectAsBytes(b -> b.bucket("app-data").key("persisted.txt")).asUtf8String());
+        assertEquals("fso-ok",
+            client.getObjectAsBytes(b -> b.bucket("warehouse").key("tables/part-000.parquet")).asUtf8String());
       }
     }
 
