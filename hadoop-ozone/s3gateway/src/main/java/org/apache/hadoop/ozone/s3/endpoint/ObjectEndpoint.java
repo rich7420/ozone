@@ -423,7 +423,8 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       if (rangeHeaderVal == null || rangeHeader.isReadFull()) {
         StreamingOutput output = dest -> {
           try (OzoneInputStream key = keyDetails.getContent()) {
-            long readLength = IOUtils.copy(key, dest, getIOBufferSize(keyDetails.getDataSize()));
+            long readLength = keyDetails.getDataSize() == 0
+                ? 0 : IOUtils.copy(key, dest, getIOBufferSize(keyDetails.getDataSize()));
             getMetrics().incGetKeySuccessLength(readLength);
             perf.appendSizeBytes(readLength);
           }

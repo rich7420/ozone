@@ -259,6 +259,23 @@ class TestS3ObjectWriteGuard {
     throw new AssertionError(failure);
   }
 
+  @Test
+  void zeroLengthCopyFromSkipsBufferAllocationAndVerifiesChunks() throws IOException {
+    S3ObjectWriteGuard guard = newGuard(0);
+
+    // Integer.MAX_VALUE would throw OutOfMemoryError if copyFrom allocated byte[bufferSize] for empty payloads.
+    long copied = guard.copyFrom(new ByteArrayInputStream(new byte[0]), Integer.MAX_VALUE);
+    assertThat(copied).isZero();
+    guard.markTransferComplete();
+    guard.close();
+
+    // Chunk completion verification must still run for 0-byte chunked streams.
+    S3ObjectWriteGuard chunkGuard = newGuard(0);
+    UnsignedChunksInputStream incompleteChunks =
+        new UnsignedChunksInputStream(new ByteArrayInputStream("".getBytes(UTF_8)), KEY_PATH, TrailerHeader.CRC32);
+    assertThrows(OS3Exception.class, () -> chunkGuard.copyFrom(incompleteChunks, Integer.MAX_VALUE));
+  }
+
   private static void assertCommitBlocked(S3ObjectWriteGuard guard) {
     IOException commitFailure = assertThrows(IOException.class, guard::close);
     assertThat(commitFailure.getMessage()).isEqualTo(

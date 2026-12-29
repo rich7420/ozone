@@ -108,16 +108,18 @@ class S3ObjectWriteGuard implements AutoCloseable {
   }
 
   long copyFrom(InputStream body, int bufferSize) throws IOException {
-    byte[] buffer = new byte[bufferSize];
-    while (writtenLength < expectedLength) {
-      int toRead = Math.toIntExact(
-          Math.min(bufferSize, expectedLength - writtenLength));
-      int readLength = body.read(buffer, 0, toRead);
-      if (readLength == -1) {
-        break;
+    if (expectedLength > 0) {
+      byte[] buffer = new byte[bufferSize];
+      while (writtenLength < expectedLength) {
+        int toRead = Math.toIntExact(
+            Math.min(bufferSize, expectedLength - writtenLength));
+        int readLength = body.read(buffer, 0, toRead);
+        if (readLength == -1) {
+          break;
+        }
+        write(buffer, 0, readLength);
+        writtenLength += readLength;
       }
-      write(buffer, 0, readLength);
-      writtenLength += readLength;
     }
     verifyChunksComplete(body);
     return writtenLength;
