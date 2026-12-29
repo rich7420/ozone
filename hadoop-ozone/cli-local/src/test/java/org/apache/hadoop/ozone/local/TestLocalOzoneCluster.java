@@ -1602,6 +1602,62 @@ class TestLocalOzoneCluster {
   }
 
   @Test
+  void readinessOnlyRequestsDetailedStatusOnTimeout() throws Exception {
+    AtomicInteger detailCalls = new AtomicInteger();
+    AtomicInteger pollCalls = new AtomicInteger();
+    LocalOzoneCluster.waitForReadiness(includeDetails -> {
+      if (includeDetails) {
+        detailCalls.incrementAndGet();
+      }
+      return pollCalls.incrementAndGet() < 3 ? "still waiting" : null;
+    }, "Ozone cluster", Duration.ofSeconds(10), Duration.ofSeconds(10));
+    assertEquals(0, detailCalls.get());
+
+    AtomicInteger timeoutDetailCalls = new AtomicInteger();
+    TimeoutException timeout = assertThrows(TimeoutException.class,
+        () -> LocalOzoneCluster.waitForReadiness(includeDetails -> {
+          if (includeDetails) {
+            timeoutDetailCalls.incrementAndGet();
+            return "detailed rule blocker";
+          }
+          return "summary";
+        }, "Ozone cluster", Duration.ZERO, Duration.ofSeconds(5)));
+    assertEquals(1, timeoutDetailCalls.get());
+    assertMessageContains(timeout, "detailed rule blocker");
+  }
+
+  @Test
+  void rocksDbPreloadPropagatesErrorsAndEnforcesTimeout() throws Exception {
+    LocalOzoneCluster.awaitRocksDbPreload(null, Duration.ZERO, Duration.ofSeconds(1));
+
+    java.util.concurrent.FutureTask<Void> ok = LocalOzoneCluster.startRocksDbPreload(() -> { });
+    LocalOzoneCluster.awaitRocksDbPreload(ok, Duration.ofSeconds(5), Duration.ofSeconds(5));
+
+    java.util.concurrent.FutureTask<Void> linkageFailure = LocalOzoneCluster.startRocksDbPreload(() -> {
+      throw new UnsatisfiedLinkError("missing rocksdb jni");
+    });
+    UnsatisfiedLinkError linkageError = assertThrows(UnsatisfiedLinkError.class,
+        () -> LocalOzoneCluster.awaitRocksDbPreload(linkageFailure, Duration.ofSeconds(5), Duration.ofSeconds(5)));
+    assertTrue(linkageError.getMessage().contains("missing rocksdb jni"), linkageError.getMessage());
+
+    java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.FutureTask<Void> slow = LocalOzoneCluster.startRocksDbPreload(() -> {
+      try {
+        gate.await();
+      } catch (InterruptedException ignored) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      IOException timeout = assertThrows(IOException.class,
+          () -> LocalOzoneCluster.awaitRocksDbPreload(slow, Duration.ofMillis(20), Duration.ofSeconds(3)));
+      assertMessageContains(timeout, "PT3S");
+    } finally {
+      gate.countDown();
+    }
+  }
+
+  @Test
   void readinessTimeoutNamesTheUnmetCondition() {
     TimeoutException error = assertThrows(TimeoutException.class,
         () -> LocalOzoneCluster.waitForReadiness(() -> "only 1 of 3 datanodes have registered",

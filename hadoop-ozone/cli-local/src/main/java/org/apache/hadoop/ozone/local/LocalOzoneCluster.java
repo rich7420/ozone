@@ -169,9 +169,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -188,6 +190,7 @@ import org.apache.hadoop.hdds.scm.server.SCMStorageConfig;
 import org.apache.hadoop.hdds.scm.server.StorageContainerManager;
 import org.apache.hadoop.hdds.server.http.HttpConfig;
 import org.apache.hadoop.hdds.utils.IOUtils;
+import org.apache.hadoop.hdds.utils.db.managed.ManagedRocksObjectUtils;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.HddsDatanodeService;
 import org.apache.hadoop.ozone.OmUtils;
@@ -255,8 +258,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private static final String DATANODE_REPLICATION_PORT_KEY_SUFFIX = "replication";
   private static final int LOCAL_RATIS_RPC_TIMEOUT_SECONDS = 1;
   static final String LOCAL_INITIAL_HEARTBEAT_INTERVAL_DEFAULT = "250ms";
-  static final String LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT = "250ms";
-  static final String LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT = "100ms";
+  static final String LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT = "50ms";
+  static final String LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT = "25ms";
   static final String LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT = "100ms";
   static final String SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY =
       OZONE_SCM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.min";
@@ -286,7 +289,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT = "64MB";
   static final String LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT = "8MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
-  private static final long READINESS_POLL_INTERVAL_MILLIS = 100;
+  private static final long READINESS_POLL_INTERVAL_MILLIS = 25;
   private static final long READINESS_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   private static final int MAX_PORT = 65_535;
@@ -386,7 +389,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       Duration startupTimeout = config.getStartupTimeout();
       enableSameJvmMetricsMode();
       PreparedConfiguration prepared = prepareConfiguration();
-      initializeStorage(prepared.getConfiguration());
+      FutureTask<Void> rocksDbPreload = initializeStorage(prepared.getConfiguration());
+      awaitRocksDbPreload(rocksDbPreload, remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       startScm(prepared.getConfiguration());
       // Wait for local SCM leader before starting OM so OM#getScmInfo avoids a 2s failover retry sleep.
       waitForScmLeader(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
@@ -1059,12 +1063,64 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         datanodeDir.resolve(RATIS_DIR_NAME).toString());
   }
 
-  private void initializeStorage(OzoneConfiguration conf) throws IOException {
+  private FutureTask<Void> initializeStorage(OzoneConfiguration conf) throws IOException {
     SCMStorageConfig scmStorage = new SCMStorageConfig(conf);
     OMStorage omStorage = new OMStorage(conf);
     String clusterId = resolveClusterId(scmStorage, omStorage);
-    String scmId = initializeScmStorage(conf, scmStorage, clusterId);
-    initializeOmStorage(conf, omStorage, clusterId, scmId);
+    boolean freshScmStorage = scmStorage.getState() != INITIALIZED;
+    if (freshScmStorage) {
+      requireStorageFormatting("SCM");
+    }
+    FutureTask<Void> rocksDbPreload = freshScmStorage
+        ? startRocksDbPreload(ManagedRocksObjectUtils::loadRocksDBLibrary) : null;
+    try {
+      String scmId = initializeScmStorage(conf, scmStorage, clusterId);
+      initializeOmStorage(conf, omStorage, clusterId, scmId);
+      return rocksDbPreload;
+    } catch (IOException | RuntimeException | Error ex) {
+      if (rocksDbPreload != null) {
+        rocksDbPreload.cancel(true);
+      }
+      throw ex;
+    }
+  }
+
+  static FutureTask<Void> startRocksDbPreload(Runnable loader) {
+    FutureTask<Void> task = new FutureTask<>(loader, null);
+    Thread thread = new Thread(task, "local-rocksdb-preload");
+    thread.setDaemon(true);
+    thread.start();
+    return task;
+  }
+
+  static void awaitRocksDbPreload(FutureTask<Void> preload, Duration timeout, Duration reportedTimeout)
+      throws Exception {
+    if (preload == null) {
+      return;
+    }
+    if (timeout.isZero() || timeout.isNegative()) {
+      preload.cancel(true);
+      throw new IOException("Timed out after " + reportedTimeout + " waiting for RocksDB native library loading.");
+    }
+    try {
+      preload.get(TimeUnit.NANOSECONDS.convert(timeout), TimeUnit.NANOSECONDS);
+    } catch (TimeoutException ex) {
+      preload.cancel(true);
+      throw new IOException("Timed out after " + reportedTimeout + " waiting for RocksDB native library loading.", ex);
+    } catch (InterruptedException ex) {
+      preload.cancel(true);
+      Thread.currentThread().interrupt();
+      throw ex;
+    } catch (ExecutionException ex) {
+      Throwable cause = ex.getCause();
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      if (cause instanceof Exception) {
+        throw (Exception) cause;
+      }
+      throw new IOException("Failed to load RocksDB native library.", cause);
+    }
   }
 
   private String resolveClusterId(SCMStorageConfig scmStorage,
@@ -1272,10 +1328,15 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   static void waitForReadiness(Supplier<String> blocker, String subject, Duration timeout, Duration reportedTimeout)
       throws InterruptedException, TimeoutException {
+    waitForReadiness(includeDetails -> blocker.get(), subject, timeout, reportedTimeout);
+  }
+
+  static void waitForReadiness(Function<Boolean, String> blocker, String subject, Duration timeout,
+      Duration reportedTimeout) throws InterruptedException, TimeoutException {
     long startNanos = System.nanoTime();
     long nextLogNanos = startNanos + READINESS_LOG_INTERVAL_NANOS;
     while (true) {
-      String reason = blocker.get();
+      String reason = blocker.apply(false);
       if (reason == null) {
         if (timeout.isNegative() || (timeout.isZero() && !reportedTimeout.isZero())) {
           throw new TimeoutException("Timed out waiting " + reportedTimeout + " for the local " + subject
@@ -1287,11 +1348,23 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       Duration elapsed = Duration.ofNanos(Math.max(0L, now - startNanos));
       // Compared as a Duration because timeout.toNanos() overflows for very long timeouts.
       if (elapsed.compareTo(timeout) >= 0) {
+        String detailedReason = blocker.apply(true);
+        if (detailedReason == null) {
+          if (timeout.isNegative() || (timeout.isZero() && !reportedTimeout.isZero())) {
+            throw new TimeoutException("Timed out waiting " + reportedTimeout + " for the local " + subject
+                + " to become ready.");
+          }
+          return;
+        }
         throw new TimeoutException("Timed out waiting " + reportedTimeout + " for the local " + subject
-            + " to become ready: " + reason + ".");
+            + " to become ready: " + detailedReason + ".");
       }
       if (now >= nextLogNanos) {
-        LOG.info("Waiting for the local {} to become ready: {}.", subject, reason);
+        String detailedReason = blocker.apply(true);
+        if (detailedReason == null) {
+          return;
+        }
+        LOG.info("Waiting for the local {} to become ready: {}.", subject, detailedReason);
         nextLogNanos = now + READINESS_LOG_INTERVAL_NANOS;
       }
       long remainingMillis = TimeUnit.MILLISECONDS.convert(timeout.minus(elapsed));
@@ -1299,7 +1372,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private String clusterReadinessBlocker() {
+  private String clusterReadinessBlocker(boolean includeSafeModeDetails) {
     if (!scm.checkLeader()) {
       return "SCM has no Ratis leader yet";
     }
@@ -1313,8 +1386,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
     // SCM refuses block allocation until both SafeModeManager and SCMContext leave safe mode.
     if (scm.isInSafeMode() || scm.getScmContext().isInSafeMode()) {
-      return "SCM is still in safe mode ("
-          + formatSafeModeRuleBlocker(scm.getRuleStatus()) + ")";
+      return includeSafeModeDetails
+          ? "SCM is still in safe mode (" + formatSafeModeRuleBlocker(scm.getRuleStatus()) + ")"
+          : "SCM is still in safe mode";
     }
     return null;
   }

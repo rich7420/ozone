@@ -17,6 +17,16 @@
 
 package org.apache.hadoop.ozone.s3;
 
+import org.apache.hadoop.ozone.s3.endpoint.BucketEndpoint;
+import org.apache.hadoop.ozone.s3.endpoint.CompleteMultipartUploadRequestUnmarshaller;
+import org.apache.hadoop.ozone.s3.endpoint.MultiDeleteRequestUnmarshaller;
+import org.apache.hadoop.ozone.s3.endpoint.ObjectEndpoint;
+import org.apache.hadoop.ozone.s3.endpoint.PlainTextMultipartUploadReader;
+import org.apache.hadoop.ozone.s3.endpoint.RootEndpoint;
+import org.apache.hadoop.ozone.s3.exception.BadRequestExceptionMapper;
+import org.apache.hadoop.ozone.s3.exception.OS3ExceptionMapper;
+import org.apache.hadoop.ozone.s3.exception.OSTSExceptionMapper;
+import org.apache.hadoop.ozone.s3.exception.OSTSNotFoundExceptionMapper;
 import org.glassfish.jersey.server.ResourceConfig;
 
 /**
@@ -24,6 +34,25 @@ import org.glassfish.jersey.server.ResourceConfig;
  */
 public class GatewayApplication extends ResourceConfig {
   public GatewayApplication() {
-    packages("org.apache.hadoop.ozone.s3");
+    registerClasses(
+        RootEndpoint.class,
+        BucketEndpoint.class,
+        ObjectEndpoint.class,
+        AuthorizationFilter.class,
+        ClientIpFilter.class,
+        HeaderPreprocessor.class,
+        ReadConsistencyFilter.class,
+        VirtualHostStyleFilter.class,
+        CommonHeadersContainerResponseFilter.class,
+        TracingFilter.class,
+        PendingOperationsListener.class,
+        S3STSHeadersResponseFilter.class,
+        BadRequestExceptionMapper.class,
+        OS3ExceptionMapper.class,
+        OSTSExceptionMapper.class,
+        OSTSNotFoundExceptionMapper.class,
+        CompleteMultipartUploadRequestUnmarshaller.class,
+        MultiDeleteRequestUnmarshaller.class,
+        PlainTextMultipartUploadReader.class);
   }
 }
