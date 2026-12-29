@@ -32,7 +32,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import org.apache.hadoop.hdds.HddsConfigKeys;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.hadoop.hdds.conf.ConfigurationSource;
 import org.apache.hadoop.hdds.protocol.DatanodeDetails;
 import org.apache.hadoop.hdds.protocol.DatanodeID;
@@ -89,6 +89,7 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
   private final ContainerDispatcher storageContainer;
   private final GrpcXceiverService xceiverService;
   private boolean isStarted;
+  private final AtomicBoolean resourcesClosed = new AtomicBoolean(false);
   private DatanodeDetails datanodeDetails;
   private EventLoopGroup eventLoopGroup;
   private final XceiverServerGrpcMetrics metrics;
@@ -153,10 +154,10 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
     LOG.info("GrpcServer channel type {}", channelType.getSimpleName());
     xceiverService = new GrpcXceiverService(dispatcher, dnConf.getStreamReadFileIdleTimeout(),
         datanodeDetails.threadNamePrefix());
-    String bindHost = conf.getTrimmed(HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY);
+    String bindHost = conf.getTrimmed(OzoneConfigKeys.HDDS_CONTAINER_IPC_BIND_HOST_KEY);
     NettyServerBuilder serverBuilder =
         (bindHost != null && !bindHost.isEmpty()
-            && !HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_DEFAULT.equals(bindHost))
+            && !OzoneConfigKeys.HDDS_CONTAINER_IPC_BIND_HOST_DEFAULT.equals(bindHost))
             ? NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
             : NettyServerBuilder.forPort(port);
     NettyServerBuilder nettyServerBuilder = serverBuilder
@@ -216,13 +217,17 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
   }
 
   @Override
-  public void start() throws IOException {
+  public synchronized void start() throws IOException {
+    if (resourcesClosed.get()) {
+      throw new IOException("XceiverServerGrpc has already been stopped.");
+    }
     if (!isStarted) {
       try {
         server.start();
       } catch (IOException e) {
         LOG.error("Error while starting the server", e);
-        if (e.getMessage().contains("Failed to bind to address")) {
+        releaseOwnedResources(false);
+        if (e.getMessage() != null && e.getMessage().contains("Failed to bind to address")) {
           throw new BindException(e.getMessage());
         } else {
           throw e;
@@ -244,12 +249,11 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
   }
 
   @Override
-  public void stop() {
-    metrics.unregister();
+  public synchronized void stop() {
+    boolean terminated = false;
+    boolean interrupted = false;
     if (isStarted) {
       isStarted = false;
-      boolean terminated = false;
-      boolean interrupted = false;
       try {
         server.shutdown();
         terminated = server.awaitTermination(5, TimeUnit.SECONDS);
@@ -262,17 +266,24 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
         LOG.error("failed to shutdown XceiverServerGrpc", e);
         interrupted = true;
         server.shutdownNow();
-      } finally {
-        xceiverService.shutdown();
-        if (terminated) {
-          eventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
-        } else {
-          eventLoopGroup.shutdownGracefully().awaitUninterruptibly(5, TimeUnit.SECONDS);
-        }
-        if (interrupted) {
-          Thread.currentThread().interrupt();
-        }
       }
+    }
+    releaseOwnedResources(terminated);
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private void releaseOwnedResources(boolean terminatedGracefully) {
+    if (!resourcesClosed.compareAndSet(false, true)) {
+      return;
+    }
+    metrics.unregister();
+    xceiverService.shutdown();
+    if (terminatedGracefully) {
+      eventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
+    } else {
+      eventLoopGroup.shutdownGracefully().awaitUninterruptibly(5, TimeUnit.SECONDS);
     }
   }
 

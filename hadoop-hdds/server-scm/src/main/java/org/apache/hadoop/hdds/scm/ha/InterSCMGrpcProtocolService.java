@@ -75,9 +75,9 @@ public class InterSCMGrpcProtocolService {
         ScmConfigKeys.OZONE_SCM_HA_GRPC_SERVER_PERMIT_KEEPALIVE_TIME_DEFAULT,
         TimeUnit.MILLISECONDS);
 
-    String bindHost = conf.getTrimmed(ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY);
+    String bindHost = conf.getTrimmed(ScmConfigKeys.OZONE_SCM_GRPC_BIND_HOST_KEY);
     NettyServerBuilder serverBuilder =
-        (bindHost != null && !bindHost.isEmpty() && !ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_DEFAULT.equals(bindHost))
+        (bindHost != null && !bindHost.isEmpty() && !ScmConfigKeys.OZONE_SCM_GRPC_BIND_HOST_DEFAULT.equals(bindHost))
             ? NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
             : (NettyServerBuilder) ServerBuilder.forPort(port);
     NettyServerBuilder nettyServerBuilder =

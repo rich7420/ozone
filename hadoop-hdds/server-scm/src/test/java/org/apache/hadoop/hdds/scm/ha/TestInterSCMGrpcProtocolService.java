@@ -143,7 +143,7 @@ class TestInterSCMGrpcProtocolService {
     int port = PortAllocator.getFreePort();
     OzoneConfiguration conf = new OzoneConfiguration();
     conf.setInt(ScmConfigKeys.OZONE_SCM_GRPC_PORT_KEY, port);
-    conf.set(ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY, "127.0.0.1");
+    conf.set(ScmConfigKeys.OZONE_SCM_GRPC_BIND_HOST_KEY, "127.0.0.1");
     InterSCMGrpcProtocolService service = new InterSCMGrpcProtocolService(conf, mock(StorageContainerManager.class));
     service.start();
     try {

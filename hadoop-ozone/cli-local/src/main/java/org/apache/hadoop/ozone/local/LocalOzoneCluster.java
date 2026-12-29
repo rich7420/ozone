@@ -56,6 +56,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_BIND_H
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DB_DIRS;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_GRPC_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_GRPC_PORT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_PREFIX;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
@@ -72,6 +73,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_RATIS_PORT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_SECURITY_SERVICE_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_SECURITY_SERVICE_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.server.http.BaseHttpServer.SERVER_DIR;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_ADMIN_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_DATANODE_STORAGE_DIR;
@@ -86,6 +88,8 @@ import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_DIRS;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION_TYPE;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_S3_VOLUME_NAME;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_S3_VOLUME_NAME_DEFAULT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE_DEFAULT;
 import static org.apache.hadoop.ozone.OzoneConsts.OZONE_RATIS_SNAPSHOT_DIR;
@@ -159,6 +163,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -168,6 +173,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -188,6 +194,7 @@ import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.conf.StorageUnit;
 import org.apache.hadoop.hdds.conf.TimeDurationUtil;
 import org.apache.hadoop.hdds.protocol.proto.StorageContainerLocationProtocolProtos.SafeModeRuleStatusProto;
+import org.apache.hadoop.hdds.scm.node.NodeStatus;
 import org.apache.hadoop.hdds.scm.proxy.SCMClientConfig;
 import org.apache.hadoop.hdds.scm.server.SCMStorageConfig;
 import org.apache.hadoop.hdds.scm.server.StorageContainerManager;
@@ -317,6 +324,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       OZONE_OM_HA_PREFIX + ".raft.server.log.unsafe-flush.enabled";
   static final String SCM_RATIS_LOG_UNSAFE_FLUSH_KEY =
       OZONE_SCM_HA_PREFIX + ".raft.server.log.unsafe-flush.enabled";
+  static final String OM_RATIS_LOG_ASYNC_FLUSH_KEY =
+      OZONE_OM_HA_PREFIX + ".raft.server.log.async-flush.enabled";
+  static final String SCM_RATIS_LOG_ASYNC_FLUSH_KEY =
+      OZONE_SCM_HA_PREFIX + ".raft.server.log.async-flush.enabled";
   static final String CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY = "ozone.client.hbase.enhancements.allowed";
   static final String CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY = "ozone.client.stream.putblock.piggybacking";
   static final String LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT = "64MB";
@@ -370,7 +381,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private final LocalOzoneClusterConfig config;
   private final OzoneConfiguration seedConfiguration;
   private final BucketProvisioner bucketProvisioner;
-  private boolean closed;
+  private final String s3BootstrapToken;
+  private final Object lifecycleLock = new Object();
+  private volatile boolean closed;
+  private Thread activeStartupThread;
+  private CountDownLatch activeStartupLatch;
 
   private PreparedConfiguration preparedConfiguration;
   private volatile StorageContainerManager scm;
@@ -388,18 +403,27 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   public LocalOzoneCluster(LocalOzoneClusterConfig config,
       OzoneConfiguration seedConfiguration) {
-    this(config, seedConfiguration, new LocalS3BucketProvisioner(
-        config.getS3AccessKey(),
-        config.getS3SecretKey(),
-        config.getS3Region()));
+    this(config, seedConfiguration, null, UUID.randomUUID().toString());
   }
 
   LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
       BucketProvisioner bucketProvisioner) {
+    this(config, seedConfiguration, Objects.requireNonNull(bucketProvisioner, "bucketProvisioner"),
+        UUID.randomUUID().toString());
+  }
+
+  private LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
+      BucketProvisioner bucketProvisioner, String s3BootstrapToken) {
     this.config = Objects.requireNonNull(config, "config");
     this.seedConfiguration = new OzoneConfiguration(
         Objects.requireNonNull(seedConfiguration, "seedConfiguration"));
-    this.bucketProvisioner = Objects.requireNonNull(bucketProvisioner, "bucketProvisioner");
+    this.s3BootstrapToken = Objects.requireNonNull(s3BootstrapToken, "s3BootstrapToken");
+    this.bucketProvisioner = bucketProvisioner != null ? bucketProvisioner
+        : new LocalS3BucketProvisioner(
+            config.getS3AccessKey(),
+            config.getS3SecretKey(),
+            config.getS3Region(),
+            s3BootstrapToken);
   }
 
   interface BucketProvisioner {
@@ -410,43 +434,58 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         LocalOzoneClusterConfig.BucketSpec bucketSpec, Duration timeout) throws IOException {
       ensureBucket(s3Address, displayHost, bucketSpec.getName(), timeout);
     }
+
+    default void verifyS3GatewayReachable(InetSocketAddress s3Address, String displayHost, Duration timeout)
+        throws IOException {
+    }
   }
 
   @Override
   public void start() throws Exception {
-    if (closed) {
-      throw new IOException("Local Ozone cluster is already closed.");
-    }
-    if (scm != null && om != null) {
-      return;
-    }
-    if (scm != null || om != null) {
-      throw new IOException("Local Ozone cluster is partially started.");
+    CountDownLatch startupLatch = new CountDownLatch(1);
+    synchronized (lifecycleLock) {
+      if (closed) {
+        throw new IOException("Local Ozone cluster is already closed.");
+      }
+      if (scm != null && om != null) {
+        return;
+      }
+      if (scm != null || om != null || activeStartupThread != null) {
+        throw new IOException("Local Ozone cluster is partially started.");
+      }
+      activeStartupThread = Thread.currentThread();
+      activeStartupLatch = startupLatch;
     }
 
     AsyncServiceStart<Gateway> s3gStart = null;
-    AsyncServiceStart<Void> datanodesStart = null;
+    AsyncServiceStart<List<HddsDatanodeService>> datanodesStart = null;
     try {
       long startupStartNanos = System.nanoTime();
       Duration startupTimeout = config.getStartupTimeout();
       enableSameJvmMetricsMode();
       PreparedConfiguration prepared = prepareConfiguration();
+      checkNotClosedDuringStartup();
       initializeProcessGlobals(prepared.getConfiguration());
       if (config.isS3gEnabled()) {
-        // S3 Gateway binds Jetty/Weld/Jersey without touching OM/DN; keep traffic/readiness gated until cluster is up.
-        s3gStart = startS3GatewayAsync(new OzoneConfiguration(prepared.getConfiguration()));
+        // S3 Gateway binds Jetty/Weld/Jersey without touching OM/DN; keep external traffic held until cluster is up.
+        s3gStart = startS3GatewayAsync(new OzoneConfiguration(prepared.getConfiguration()), startupTimeout);
       }
       FutureTask<Void> rocksDbPreload = initializeStorage(prepared.getConfiguration());
       awaitRocksDbPreload(rocksDbPreload, remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+      checkNotClosedDuringStartup();
       startScm(new OzoneConfiguration(prepared.getConfiguration()));
       // Wait for local SCM leader before starting OM and datanodes so OM#getScmInfo avoids a 2s failover retry sleep.
       waitForScmLeader(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+      checkNotClosedDuringStartup();
       // OM and datanodes depend only on SCM, so boot them concurrently.
       datanodesStart = startDatanodesAsync(prepared.getDatanodeConfigurations());
       startOm(new OzoneConfiguration(prepared.getConfiguration()));
-      datanodesStart.await(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+      List<HddsDatanodeService> startedDatanodes =
+          datanodesStart.await(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       datanodesStart = null;
+      datanodes.addAll(startedDatanodes);
       waitForClusterReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+      checkNotClosedDuringStartup();
       if (config.isReconEnabled()) {
         startRecon(new OzoneConfiguration(prepared.getConfiguration()),
             remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
@@ -456,8 +495,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         s3gStart = null;
         localS3TrafficReady = true;
         waitForS3GatewayReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+        verifyS3GatewayReachable(startupStartNanos, startupTimeout);
         provisionInitialBuckets(startupStartNanos, startupTimeout);
+        checkNotClosedDuringStartup();
         localS3Ready = true;
+        s3Gateway.releaseLocalStartupGate(true);
       }
     } catch (Exception | Error ex) {
       // Roll back without latching closed: the caller's close() still owns the
@@ -470,6 +512,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       }
       stopServices();
       throw ex;
+    } finally {
+      synchronized (lifecycleLock) {
+        activeStartupThread = null;
+        activeStartupLatch = null;
+      }
+      startupLatch.countDown();
+    }
+  }
+
+  private void checkNotClosedDuringStartup() throws IOException {
+    if (closed) {
+      throw new IOException("Local Ozone cluster was closed during startup.");
     }
   }
 
@@ -493,7 +547,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     acquireDataDirLock();
     PersistedPortState persistedPorts = loadPersistedPortState();
     PortAllocator portAllocator = new PortAllocator(
-        excludedDynamicPorts(persistedPorts), config.getBindHost(), config.getS3BindHost());
+        excludedDynamicPorts(persistedPorts), config.getBindHost(),
+        config.isS3gEnabled() ? config.getS3BindHost() : null);
     int scmPort = configureScm(conf, persistedPorts, portAllocator);
     int omPort = configureOm(conf, persistedPorts, portAllocator);
     int s3gPort = configureS3Gateway(conf, persistedPorts, portAllocator);
@@ -512,8 +567,88 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   @Override
   public String getDisplayHost() {
-    return LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getHost())
-        ? LocalOzoneClusterConfig.DEFAULT_HOST : config.getHost();
+    String host = config.getHost();
+    if (LocalOzoneClusterConfig.WILDCARD_HOST.equals(host)) {
+      return LocalOzoneClusterConfig.DEFAULT_HOST;
+    }
+    if ("::".equals(host) || "[::]".equals(host)) {
+      return "::1";
+    }
+    return stripBrackets(host);
+  }
+
+  /**
+   * Returns the client-reachable host for the S3 Gateway listener. When {@code --s3-bind-host}
+   * binds a specific interface different from {@code --bind-host} (such as {@code ::1} or
+   * {@code 127.0.0.2}), advertises that bound host if {@link #getDisplayHost()} does not resolve
+   * to it.
+   */
+  String getS3DisplayHost() {
+    String displayHost = getDisplayHost();
+    String s3BindHost = stripBrackets(config.getS3BindHost());
+    String bindHost = stripBrackets(config.getBindHost());
+    if (s3BindHost.equals(bindHost) || LocalOzoneClusterConfig.WILDCARD_HOST.equals(s3BindHost)) {
+      return displayHost;
+    }
+    if ("::".equals(s3BindHost)) {
+      return isIpv6Resolvable(displayHost) ? displayHost : "::1";
+    }
+    InetSocketAddress bound = getS3gBoundAddress();
+    if (bound != null && bound.getAddress() != null) {
+      InetAddress boundAddress = bound.getAddress();
+      if (boundAddress.isAnyLocalAddress()) {
+        if (boundAddress instanceof Inet6Address) {
+          return isIpv6Resolvable(displayHost) ? displayHost : "::1";
+        }
+        return displayHost;
+      }
+      if (hostResolvesTo(displayHost, boundAddress)) {
+        return displayHost;
+      }
+      return s3BindHost;
+    }
+    try {
+      InetAddress target = InetAddress.getByName(s3BindHost);
+      if (hostResolvesTo(displayHost, target)) {
+        return displayHost;
+      }
+    } catch (IOException ignored) {
+      // Fall back to the explicitly configured S3 bind host.
+    }
+    return s3BindHost;
+  }
+
+  private static String stripBrackets(String host) {
+    if (host != null && host.startsWith("[") && host.endsWith("]")) {
+      return host.substring(1, host.length() - 1);
+    }
+    return host;
+  }
+
+  private static boolean isIpv6Resolvable(String host) {
+    try {
+      for (InetAddress candidate : InetAddress.getAllByName(host)) {
+        if (candidate instanceof Inet6Address) {
+          return true;
+        }
+      }
+    } catch (IOException ignored) {
+      return false;
+    }
+    return false;
+  }
+
+  private static boolean hostResolvesTo(String host, InetAddress target) {
+    try {
+      for (InetAddress candidate : InetAddress.getAllByName(host)) {
+        if (target.equals(candidate)) {
+          return true;
+        }
+      }
+    } catch (IOException ignored) {
+      return false;
+    }
+    return false;
   }
 
   @Override
@@ -524,6 +659,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   @Override
   public int getOmPort() {
     return om.getOmRpcServerAddr().getPort();
+  }
+
+  @Override
+  public String getOfsUri() {
+    return "ofs://" + address(getDisplayHost(), getOmPort()) + "/" + resolveS3VolumeName();
+  }
+
+  private String resolveS3VolumeName() {
+    OzoneConfiguration conf = preparedConfiguration != null
+        ? preparedConfiguration.getConfiguration() : seedConfiguration;
+    String volume = conf.getTrimmed(OZONE_S3_VOLUME_NAME, OZONE_S3_VOLUME_NAME_DEFAULT);
+    return volume.isEmpty() ? OZONE_S3_VOLUME_NAME_DEFAULT : volume;
   }
 
   /**
@@ -542,7 +689,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   @Override
   public String getS3Endpoint() {
     int port = getS3gPort();
-    return port > 0 ? "http://" + address(getDisplayHost(), port) : "";
+    return port > 0 ? "http://" + address(getS3DisplayHost(), port) : "";
   }
 
   @Override
@@ -550,15 +697,16 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (s3Gateway == null || !s3Gateway.isHealthCheckEnabled()) {
       return "";
     }
+    String s3Host = getS3DisplayHost();
     if (s3Gateway.isLocalHealthEndpointActive()) {
       int s3Port = getS3gPort();
-      return s3Port > 0 ? "http://" + address(getDisplayHost(), s3Port) + "/-/ready" : "";
+      return s3Port > 0 ? "http://" + address(s3Host, s3Port) + "/-/ready" : "";
     }
     InetSocketAddress webAdminAddress = s3Gateway.getWebAdminHttpAddress();
     if (webAdminAddress == null || webAdminAddress.getPort() <= 0) {
       return "";
     }
-    return "http://" + address(getDisplayHost(), webAdminAddress.getPort()) + "/health/ready";
+    return "http://" + address(s3Host, webAdminAddress.getPort()) + "/health/ready";
   }
 
   /** Returns the bound S3 Gateway HTTP address, or null when the S3 Gateway is not running. */
@@ -571,9 +719,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     return s3Gateway != null ? s3Gateway.getWebAdminHttpAddress() : null;
   }
 
-  /** Returns the OM bucket layout for a bucket under {@code /s3v}. */
+  /** Returns the OM bucket layout for a bucket under the effective S3 volume. */
   BucketLayout getS3BucketLayout(String bucketName) throws IOException {
-    return om.getBucketInfo("s3v", bucketName).getBucketLayout();
+    return om.getBucketInfo(resolveS3VolumeName(), bucketName).getBucketLayout();
   }
 
   @Override
@@ -594,19 +742,41 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   @Override
   public void close() throws IOException {
-    if (closed) {
-      return;
+    Thread startingThread;
+    CountDownLatch startingLatch;
+    synchronized (lifecycleLock) {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      startingThread = activeStartupThread;
+      startingLatch = activeStartupLatch;
     }
-    closed = true;
 
-    try {
-      stopServices();
-    } finally {
-      // Ephemeral mode owns the data directory lifecycle only when this instance acquired the lock.
-      if (config.isEphemeral() && dataDirLock != null) {
-        deleteEphemeralDataDir();
-      } else {
-        releaseDataDirLock();
+    boolean startupUnwound = true;
+    if (startingThread != null && startingThread != Thread.currentThread() && startingLatch != null) {
+      startingThread.interrupt();
+      try {
+        startupUnwound = startingLatch.await(15L, TimeUnit.SECONDS);
+      } catch (InterruptedException ex) {
+        startupUnwound = false;
+        Thread.currentThread().interrupt();
+      }
+      if (!startupUnwound) {
+        LOG.warn("Timed out waiting for local Ozone startup thread to unwind before closing.");
+      }
+    }
+
+    synchronized (lifecycleLock) {
+      try {
+        stopServices();
+      } finally {
+        // Ephemeral mode deletes the data dir only when this instance acquired the lock and startup has unwound.
+        if (config.isEphemeral() && dataDirLock != null && startupUnwound) {
+          deleteEphemeralDataDir();
+        } else {
+          releaseDataDirLock();
+        }
       }
     }
   }
@@ -657,6 +827,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     Gateway service = s3Gateway;
     s3Gateway = null;
     if (service != null) {
+      service.releaseLocalStartupGate(false);
       service.stop();
     }
   }
@@ -671,15 +842,21 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void stopDatanodes() {
+    List<HddsDatanodeService> snapshot = new ArrayList<>(datanodes);
+    datanodes.clear();
+    stopDatanodeList(snapshot);
+  }
+
+  private static void stopDatanodeList(List<HddsDatanodeService> services) {
     List<AutoCloseable> stoppers = new ArrayList<>();
-    for (int i = datanodes.size() - 1; i >= 0; i--) {
-      HddsDatanodeService service = datanodes.get(i);
+    for (int i = services.size() - 1; i >= 0; i--) {
+      HddsDatanodeService service = services.get(i);
       stoppers.add(() -> {
         service.stop();
         service.join();
       });
     }
-    datanodes.clear();
+    services.clear();
     IOUtils.close(LOG, stoppers);
   }
 
@@ -795,16 +972,32 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.setIfUnset(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE, LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT);
   }
 
-  private void configureLocalPerformanceDefaults(OzoneConfiguration conf) {
+  private void configureLocalPerformanceDefaults(OzoneConfiguration conf) throws IOException {
     // Piggybacking PutBlock onto WriteChunk eliminates a separate gRPC round-trip on small/medium object puts.
     // Only enable piggybacking when the user has not explicitly disabled ozone.client.hbase.enhancements.allowed.
     conf.setIfUnset(CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, "true");
     if (conf.getBoolean(CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false)) {
       conf.setIfUnset(CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, "true");
     }
-    if (config.getDurabilityMode() == LocalOzoneClusterConfig.DurabilityMode.RELAXED) {
-      conf.setIfUnset(OM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true");
-      conf.setIfUnset(SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true");
+    if (config.getDurabilityMode() == LocalOzoneClusterConfig.DurabilityMode.STANDARD) {
+      // Standard mode guarantees OM/SCM Raft log fsyncs and rejects conflicting unsafe-flush overrides.
+      setLocalOverride(conf, OM_RATIS_LOG_UNSAFE_FLUSH_KEY, false);
+      setLocalOverride(conf, SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, false);
+    } else {
+      if (config.isDurabilityModeExplicit()) {
+        setLocalOverride(conf, OM_RATIS_LOG_UNSAFE_FLUSH_KEY, true);
+        setLocalOverride(conf, SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, true);
+      } else {
+        conf.setIfUnset(OM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true");
+        conf.setIfUnset(SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true");
+      }
+      // Ratis rejects enabling both unsafe-flush and async-flush; validate before formatting storage.
+      if (conf.getBoolean(OM_RATIS_LOG_UNSAFE_FLUSH_KEY, false)) {
+        setLocalOverride(conf, OM_RATIS_LOG_ASYNC_FLUSH_KEY, false);
+      }
+      if (conf.getBoolean(SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, false)) {
+        setLocalOverride(conf, SCM_RATIS_LOG_ASYNC_FLUSH_KEY, false);
+      }
     }
   }
 
@@ -983,9 +1176,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         address(config.getHost(), scmHttpsPort));
     conf.set(OZONE_SCM_HTTPS_BIND_HOST_KEY, config.getBindHost());
     conf.setInt(OZONE_SCM_RATIS_PORT_KEY, scmRatisPort);
-    if (!LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getBindHost())) {
+    if (!isWildcardHost(config.getBindHost())) {
       conf.set(SCM_RATIS_GRPC_SERVER_HOST_KEY, config.getBindHost());
     }
+    conf.set(OZONE_SCM_GRPC_BIND_HOST_KEY, config.getBindHost());
     conf.setInt(OZONE_SCM_GRPC_PORT_KEY, scmGrpcPort);
     conf.setStrings(OZONE_SCM_NAMES,
         address(config.getHost(), scmDatanodePort));
@@ -1025,7 +1219,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         address(config.getHost(), omHttpsPort));
     conf.set(OZONE_OM_HTTPS_BIND_HOST_KEY, config.getBindHost());
     conf.setInt(OZONE_OM_RATIS_PORT_KEY, omRatisPort);
-    if (!LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getBindHost())) {
+    if (!isWildcardHost(config.getBindHost())) {
       conf.set(OM_RATIS_GRPC_SERVER_HOST_KEY, config.getBindHost());
     }
     conf.setInt(OZONE_OM_GRPC_PORT_KEY, omGrpcPort);
@@ -1129,6 +1323,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         reserveDatanodePort(portAllocator, persistedPorts, index,
             DATANODE_CLIENT_PORT_KEY_SUFFIX)));
     dnConf.set(HDDS_DATANODE_CLIENT_BIND_HOST_KEY, config.getBindHost());
+    dnConf.set(HDDS_CONTAINER_IPC_BIND_HOST_KEY, config.getBindHost());
     dnConf.setInt(HDDS_CONTAINER_IPC_PORT,
         reserveDatanodePort(portAllocator, persistedPorts, index,
             DATANODE_CONTAINER_IPC_PORT_KEY_SUFFIX));
@@ -1140,7 +1335,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     dnConf.setInt(HDDS_CONTAINER_RATIS_IPC_PORT, ratisPort);
     dnConf.setInt(HDDS_CONTAINER_RATIS_ADMIN_PORT, ratisAdminPort);
     dnConf.setInt(HDDS_CONTAINER_RATIS_SERVER_PORT, ratisServerPort);
-    if (!LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getBindHost())) {
+    if (!isWildcardHost(config.getBindHost())) {
       dnConf.set(DN_RATIS_GRPC_SERVER_HOST_KEY, config.getBindHost());
       dnConf.set(DN_RATIS_GRPC_CLIENT_HOST_KEY, config.getBindHost());
       dnConf.set(DN_RATIS_GRPC_ADMIN_HOST_KEY, config.getBindHost());
@@ -1151,6 +1346,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
     ReplicationServer.ReplicationConfig replicationConfig =
         dnConf.getObject(ReplicationServer.ReplicationConfig.class);
+    replicationConfig.setBindHost(config.getBindHost());
     replicationConfig.setPort(reserveDatanodePort(portAllocator,
         persistedPorts, index, DATANODE_REPLICATION_PORT_KEY_SUFFIX));
     dnConf.setFromObject(replicationConfig);
@@ -1312,34 +1508,45 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     TracingUtil.initTracing("OzoneLocal", conf);
   }
 
-  private void startDatanodes(List<OzoneConfiguration> datanodeConfigurations) {
+  private void startDatanodes(List<OzoneConfiguration> datanodeConfigurations,
+      List<HddsDatanodeService> workerDatanodes) throws InterruptedException {
     for (OzoneConfiguration dnConf : datanodeConfigurations) {
-      // Track the datanode before start() so a failed start can still be
-      // rolled back by stopServices().
+      if (Thread.currentThread().isInterrupted() || closed) {
+        throw new InterruptedException("Interrupted before starting local datanode.");
+      }
+      // Keep datanode ownership solely on the worker list until startDatanodesAsync completes.
       HddsDatanodeService datanode = new HddsDatanodeService(NO_ARGS);
-      datanodes.add(datanode);
+      workerDatanodes.add(datanode);
       datanode.start(dnConf);
     }
   }
 
-  private AsyncServiceStart<Void> startDatanodesAsync(List<OzoneConfiguration> datanodeConfigurations) {
+  private AsyncServiceStart<List<HddsDatanodeService>> startDatanodesAsync(
+      List<OzoneConfiguration> datanodeConfigurations) {
+    List<HddsDatanodeService> workerDatanodes = new CopyOnWriteArrayList<>();
     return AsyncServiceStart.launch("Datanodes", () -> {
-      startDatanodes(datanodeConfigurations);
-      return null;
-    }, () -> { });
+      startDatanodes(datanodeConfigurations, workerDatanodes);
+      return workerDatanodes;
+    }, () -> stopDatanodeList(workerDatanodes));
   }
 
-  private AsyncServiceStart<Gateway> startS3GatewayAsync(OzoneConfiguration conf) {
+  private AsyncServiceStart<Gateway> startS3GatewayAsync(OzoneConfiguration conf, Duration startupTimeout) {
     configureLocalWeldThreadPool();
     LocalS3AuthVerifier localVerifier = createLocalS3AuthVerifier();
     Gateway gateway = new Gateway();
     // startEmbeddedForLocal(), not call(): OzoneLocal owns the shutdown hook and passes any
     // in-memory local SigV4 verifier without touching OzoneConfiguration.
     gateway.getCmd().parseArgs();
+    long holdMillis = Math.max(1L, Math.min(TimeUnit.MILLISECONDS.convert(startupTimeout),
+        TimeUnit.MINUTES.toMillis(5)));
     return AsyncServiceStart.launch("S3 Gateway", () -> {
-      gateway.startEmbeddedForLocal(conf, localVerifier, () -> localS3TrafficReady, this::isLocalS3ClusterReady);
+      gateway.startEmbeddedForLocal(conf, localVerifier, () -> localS3TrafficReady,
+          this::isLocalS3ClusterReady, s3BootstrapToken, holdMillis);
       return gateway;
-    }, gateway::stop);
+    }, () -> {
+      gateway.releaseLocalStartupGate(false);
+      gateway.stop();
+    });
   }
 
   private boolean isLocalS3ClusterReady() {
@@ -1402,13 +1609,17 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
+  private static boolean isWildcardHost(String host) {
+    String normalized = stripBrackets(host);
+    return LocalOzoneClusterConfig.WILDCARD_HOST.equals(normalized) || "::".equals(normalized);
+  }
+
   private static boolean isLoopbackHost(String host) {
     if (host == null || host.isEmpty()) {
       return false;
     }
-    String normalized = host.startsWith("[") && host.endsWith("]")
-        ? host.substring(1, host.length() - 1) : host;
-    if (LocalOzoneClusterConfig.WILDCARD_HOST.equals(normalized) || "::".equals(normalized)) {
+    String normalized = stripBrackets(host);
+    if (isWildcardHost(normalized)) {
       return false;
     }
     try {
@@ -1469,36 +1680,44 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
 
     V await(Duration timeout, Duration reportedTimeout) throws Exception {
-      finished = true;
-      if (timeout.isZero() || timeout.isNegative()) {
-        future.cancel(true);
-        queueCleanup();
-        throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".");
-      }
-      // Saturate instead of overflowing Duration#toMillis() on huge timeouts.
-      long timeoutNanos = TimeUnit.NANOSECONDS.convert(timeout);
+      Future<?> cleanupFuture = null;
+      boolean restoreInterrupt = false;
       try {
+        if (timeout.isZero() || timeout.isNegative()) {
+          future.cancel(true);
+          cleanupFuture = queueCleanup();
+          throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".");
+        }
+        // Saturate instead of overflowing Duration#toMillis() on huge timeouts.
+        long timeoutNanos = TimeUnit.NANOSECONDS.convert(timeout);
         return future.get(timeoutNanos, TimeUnit.NANOSECONDS);
       } catch (TimeoutException ex) {
         future.cancel(true);
-        queueCleanup();
+        cleanupFuture = queueCleanup();
         throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".", ex);
       } catch (InterruptedException ex) {
         future.cancel(true);
-        queueCleanup();
-        Thread.currentThread().interrupt();
+        cleanupFuture = queueCleanup();
+        restoreInterrupt = true;
         throw ex;
       } catch (ExecutionException ex) {
-        IOUtils.close(LOG, startupCleanup);
+        cleanupFuture = queueCleanup();
         Throwable cause = ex.getCause();
         if (cause instanceof Error) {
           throw (Error) cause;
         }
         throw cause instanceof Exception ? (Exception) cause : ex;
       } finally {
+        finished = true;
         // shutdown(), not shutdownNow(): the timeout/cancel path queues cleanup, which shutdownNow()
         // would discard. The worker is a daemon thread, so it cannot keep the JVM alive.
         executor.shutdown();
+        if (cleanupFuture != null) {
+          awaitCleanup(cleanupFuture);
+        }
+        if (restoreInterrupt) {
+          Thread.currentThread().interrupt();
+        }
       }
     }
 
@@ -1510,6 +1729,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       future.cancel(true);
       Future<?> cleanupFuture = queueCleanup();
       executor.shutdown();
+      awaitCleanup(cleanupFuture);
+    }
+
+    private void awaitCleanup(Future<?> cleanupFuture) {
       try {
         cleanupFuture.get(ROLLBACK_CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS);
       } catch (InterruptedException ex) {
@@ -1551,6 +1774,19 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         "S3 Gateway", timeout, totalTimeout);
   }
 
+  private void verifyS3GatewayReachable(long startupStartNanos, Duration startupTimeout) throws IOException {
+    InetSocketAddress s3Address = getS3gBoundAddress();
+    if (s3Address == null || s3Address.getPort() <= 0) {
+      throw new IOException("Local S3 Gateway did not bind an HTTP listener.");
+    }
+    Duration remaining = remainingTimeout(startupStartNanos, startupTimeout);
+    if (remaining.isZero() || remaining.isNegative()) {
+      throw new IOException("Timed out after " + startupTimeout
+          + " before verifying local S3 Gateway reachability.");
+    }
+    bucketProvisioner.verifyS3GatewayReachable(s3Address, getS3DisplayHost(), remaining);
+  }
+
   void provisionInitialBuckets(long startupStartNanos, Duration startupTimeout) throws IOException {
     List<LocalOzoneClusterConfig.BucketSpec> buckets = config.getBucketSpecs();
     if (buckets.isEmpty()) {
@@ -1560,13 +1796,29 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (s3Address == null || s3Address.getPort() <= 0) {
       throw new IOException("Cannot provision S3 buckets because the local S3 Gateway is not bound.");
     }
+    String s3Host = getS3DisplayHost();
     for (LocalOzoneClusterConfig.BucketSpec bucket : buckets) {
       Duration remaining = remainingTimeout(startupStartNanos, startupTimeout);
       if (remaining.isZero() || remaining.isNegative()) {
         throw new IOException("Timed out after " + startupTimeout
             + " before provisioning S3 bucket '" + bucket.getName() + "'.");
       }
-      bucketProvisioner.ensureBucket(s3Address, getDisplayHost(), bucket, remaining);
+      bucketProvisioner.ensureBucket(s3Address, s3Host, bucket, remaining);
+      verifyProvisionedBucketLayout(bucket);
+    }
+  }
+
+  private void verifyProvisionedBucketLayout(LocalOzoneClusterConfig.BucketSpec bucket) throws IOException {
+    if (om == null || bucket.getLayout() == LocalOzoneClusterConfig.BucketLayoutMode.DEFAULT) {
+      return;
+    }
+    BucketLayout expected = bucket.getLayout() == LocalOzoneClusterConfig.BucketLayoutMode.FSO
+        ? BucketLayout.FILE_SYSTEM_OPTIMIZED : BucketLayout.OBJECT_STORE;
+    BucketLayout actual = getS3BucketLayout(bucket.getName());
+    if (actual != expected) {
+      throw new IOException("S3 bucket '" + bucket.getName() + "' has layout " + actual
+          + ", which does not match requested --bucket layout '"
+          + bucket.getLayout().name().toLowerCase(Locale.ROOT) + "' (" + expected + ").");
     }
   }
 
@@ -1637,10 +1889,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (currentOm == null || !currentOm.isLeaderReady()) {
       return "OM is not leader-ready yet";
     }
-    int registered = currentScm.getScmNodeManager().getAllNodeCount();
-    if (registered < config.getDatanodes()) {
-      return "only " + registered + " of " + config.getDatanodes()
-          + " datanodes have registered with SCM";
+    int healthy = currentScm.getScmNodeManager().getNodeCount(NodeStatus.inServiceHealthy());
+    if (healthy < config.getDatanodes()) {
+      return "only " + healthy + " of " + config.getDatanodes()
+          + " datanodes are registered and healthy with SCM";
     }
     // SCM refuses block allocation until both SafeModeManager and SCMContext leave safe mode.
     if (currentScm.isInSafeMode() || currentScm.getScmContext().isInSafeMode()) {

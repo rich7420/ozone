@@ -103,6 +103,7 @@ public final class LocalOzoneClusterConfig {
   private final boolean reconEnabled;
   private final boolean ephemeral;
   private final DurabilityMode durabilityMode;
+  private final boolean durabilityModeExplicit;
   private final Duration startupTimeout;
   private final List<BucketSpec> bucketSpecs;
   private final List<String> buckets;
@@ -131,7 +132,8 @@ public final class LocalOzoneClusterConfig {
     reconPort = builder.reconPort;
     reconEnabled = builder.reconEnabled;
     ephemeral = builder.ephemeral;
-    durabilityMode = builder.durabilityMode != null
+    durabilityModeExplicit = builder.durabilityMode != null;
+    durabilityMode = durabilityModeExplicit
         ? builder.durabilityMode
         : (ephemeral ? DurabilityMode.RELAXED : DurabilityMode.STANDARD);
     startupTimeout = Objects.requireNonNull(builder.startupTimeout,
@@ -179,11 +181,19 @@ public final class LocalOzoneClusterConfig {
     Map<String, BucketSpec> deduplicated = new LinkedHashMap<>();
     for (String rawBucket : rawBuckets) {
       BucketSpec spec = BucketSpec.parse(Objects.requireNonNull(rawBucket, "bucket"));
-      BucketSpec existing = deduplicated.putIfAbsent(spec.getName(), spec);
-      if (existing != null && existing.getLayout() != spec.getLayout()) {
-        throw new IllegalArgumentException("Conflicting layouts for --bucket '" + spec.getName()
-            + "': " + existing.getLayout().name().toLowerCase(Locale.ROOT)
-            + " vs " + spec.getLayout().name().toLowerCase(Locale.ROOT) + ".");
+      BucketSpec existing = deduplicated.get(spec.getName());
+      if (existing == null) {
+        deduplicated.put(spec.getName(), spec);
+      } else if (existing.getLayout() != spec.getLayout()) {
+        if (existing.getLayout() == BucketLayoutMode.DEFAULT && spec.getLayout() == BucketLayoutMode.OBS) {
+          deduplicated.put(spec.getName(), spec);
+        } else if (existing.getLayout() == BucketLayoutMode.OBS && spec.getLayout() == BucketLayoutMode.DEFAULT) {
+          // Keep explicit OBS specification.
+        } else {
+          throw new IllegalArgumentException("Conflicting layouts for --bucket '" + spec.getName()
+              + "': " + existing.getLayout().name().toLowerCase(Locale.ROOT)
+              + " vs " + spec.getLayout().name().toLowerCase(Locale.ROOT) + ".");
+        }
       }
     }
     return Collections.unmodifiableList(new ArrayList<>(deduplicated.values()));
@@ -304,6 +314,10 @@ public final class LocalOzoneClusterConfig {
     return durabilityMode;
   }
 
+  boolean isDurabilityModeExplicit() {
+    return durabilityModeExplicit;
+  }
+
   /**
    * Returns how long the launcher should wait for local services to become
    * ready before failing startup.
@@ -378,12 +392,13 @@ public final class LocalOzoneClusterConfig {
    */
   public enum DurabilityMode {
     /**
-     * Standard Raft log fsync on every commit (crash-safe default for persistent clusters).
+     * Standard OM/SCM Raft log fsync on every metadata commit (default for persistent clusters;
+     * single-node local datanode chunk writes use {@code STAND_ALONE/ONE}).
      */
     STANDARD,
 
     /**
-     * Enables Ratis unsafe flush for lower local write latency (default for {@code --ephemeral}
+     * Enables OM/SCM Ratis unsafe flush for lower local write latency (default for {@code --ephemeral}
      * clusters, where storage is discarded on shutdown).
      */
     RELAXED;
@@ -401,9 +416,11 @@ public final class LocalOzoneClusterConfig {
    * Bucket layout selected for an initial local S3 bucket ({@code --bucket name[:obs|:fso]}).
    */
   public enum BucketLayoutMode {
-    /** Object Store (OBS) layout, default for S3 buckets. */
+    /** Unspecified layout: uses the S3 Gateway default on create and accepts any existing layout. */
+    DEFAULT,
+    /** Explicit Object Store (OBS) layout. */
     OBS,
-    /** File System Optimized (FSO) layout for dual S3 and {@code ofs://} access. */
+    /** Explicit File System Optimized (FSO) layout for dual S3 and {@code ofs://} access. */
     FSO;
 
     public static BucketLayoutMode fromString(String value) {
@@ -411,7 +428,13 @@ public final class LocalOzoneClusterConfig {
         throw new IllegalArgumentException("Bucket layout must not be null.");
       }
       String normalized = value.trim().toUpperCase(Locale.ROOT);
-      return valueOf(normalized);
+      if ("OBS".equals(normalized)) {
+        return OBS;
+      }
+      if ("FSO".equals(normalized)) {
+        return FSO;
+      }
+      throw new IllegalArgumentException("Unsupported bucket layout: " + value);
     }
   }
 
@@ -432,7 +455,7 @@ public final class LocalOzoneClusterConfig {
       String trimmed = raw.trim();
       int colon = trimmed.indexOf(':');
       if (colon < 0) {
-        return new BucketSpec(trimmed, BucketLayoutMode.OBS);
+        return new BucketSpec(trimmed, BucketLayoutMode.DEFAULT);
       }
       if (trimmed.indexOf(':', colon + 1) >= 0) {
         throw new IllegalArgumentException("Invalid bucket spec '" + trimmed
@@ -463,7 +486,7 @@ public final class LocalOzoneClusterConfig {
     }
 
     public String format() {
-      return layout == BucketLayoutMode.OBS ? name : name + ":" + layout.name().toLowerCase(Locale.ROOT);
+      return layout == BucketLayoutMode.DEFAULT ? name : name + ":" + layout.name().toLowerCase(Locale.ROOT);
     }
 
     @Override

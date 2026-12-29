@@ -39,12 +39,17 @@ import java.net.Proxy;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.enterprise.inject.spi.BeanManager;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
 import org.apache.hadoop.hdds.conf.MutableConfigurationSource;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
+import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.s3secret.S3SecretConfigKeys;
 import org.apache.hadoop.ozone.s3sts.S3STSConfigKeys;
@@ -57,10 +62,13 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
 /**
  * Tests the CDI wiring of the S3 Gateway HTTP servers.
  */
+@Execution(ExecutionMode.SAME_THREAD)
 class TestS3GatewayHttpServers {
 
   /**
@@ -79,17 +87,22 @@ class TestS3GatewayHttpServers {
    */
   private static String previousKerberosRealm;
   private static String previousKerberosKdc;
+  private static boolean previousMetricsMiniClusterMode;
 
   @BeforeAll
   static void fakeKerberosRealm() {
     previousKerberosRealm = System.getProperty("java.security.krb5.realm");
     previousKerberosKdc = System.getProperty("java.security.krb5.kdc");
+    previousMetricsMiniClusterMode = DefaultMetricsSystem.inMiniClusterMode();
+    DefaultMetricsSystem.setMiniClusterMode(true);
     System.setProperty("java.security.krb5.realm", "EXAMPLE.COM");
     System.setProperty("java.security.krb5.kdc", "localhost");
   }
 
   @AfterAll
   static void clearKerberosRealm() {
+    DefaultMetricsSystem.shutdown();
+    DefaultMetricsSystem.setMiniClusterMode(previousMetricsMiniClusterMode);
     if (previousKerberosRealm == null) {
       System.clearProperty("java.security.krb5.realm");
     } else {
@@ -357,7 +370,7 @@ class TestS3GatewayHttpServers {
   void localHealthFilterServesSinglePortProbesAndPreservesS3Namespace() throws Exception {
     OzoneConfiguration conf = newConf();
     conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
-    conf.set(S3GatewayConfigKeys.OZONE_S3G_DOMAIN_NAME, "s3.local");
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_DOMAIN_NAME, "example.test,s3.example.test");
     AtomicBoolean trafficEnabled = new AtomicBoolean(false);
     AtomicBoolean ready = new AtomicBoolean(false);
     LocalS3HealthFilter filter = new LocalS3HealthFilter(conf, trafficEnabled::get, ready::get);
@@ -368,10 +381,12 @@ class TestS3GatewayHttpServers {
       server.start();
       InetSocketAddress addr = server.getHttpAddress();
 
-      // Before readiness: liveness is 200 OK, readiness is 503 NOT READY, S3 traffic is gated with 503 XML.
-      for (String livePath : new String[]{"/-/live", "/health/live", "/minio/health/live"}) {
-        assertHttpResponse(addr, "GET", livePath, 200, "OK");
-        assertHttpResponse(addr, "HEAD", livePath, 200, null);
+      // Before readiness: /-/live is 200 OK; gated live aliases and readiness are 503 NOT READY; S3 is gated 503 XML.
+      assertHttpResponse(addr, "GET", "/-/live", 200, "OK");
+      assertHttpResponse(addr, "HEAD", "/-/live", 200, null);
+      for (String gatedLivePath : new String[]{"/health/live", "/minio/health/live"}) {
+        assertHttpResponse(addr, "GET", gatedLivePath, 503, "NOT READY");
+        assertHttpResponse(addr, "HEAD", gatedLivePath, 503, null);
       }
       for (String readyPath : new String[]{"/-/ready", "/health/ready", "/minio/health/ready"}) {
         assertHttpResponse(addr, "GET", readyPath, 503, "NOT READY");
@@ -391,7 +406,12 @@ class TestS3GatewayHttpServers {
       assertEquals(503, queryHealth.status, queryHealth.body);
       assertTrue(queryHealth.body.contains("<Code>ServiceUnavailable</Code>"), queryHealth.body);
 
-      HttpResponse vhostHealth = sendRawHttpGet(addr, "/health/ready", "bucket.s3.local");
+      HttpResponse bareQueryHealth = sendRequest(addr, "GET", "/-/ready?");
+      assertEquals(503, bareQueryHealth.status, bareQueryHealth.body);
+      assertTrue(bareQueryHealth.body.contains("<Code>ServiceUnavailable</Code>"), bareQueryHealth.body);
+
+      // Virtual-host bucket under longest matching domain passes through; exact gateway domain stays path-style.
+      HttpResponse vhostHealth = sendRawHttpGet(addr, "/health/ready", "bucket.s3.example.test");
       assertEquals(503, vhostHealth.status, vhostHealth.body);
       assertTrue(vhostHealth.body.contains("<Code>ServiceUnavailable</Code>"), vhostHealth.body);
 
@@ -399,18 +419,99 @@ class TestS3GatewayHttpServers {
       assertEquals(503, putHealth.status, putHealth.body);
       assertTrue(putHealth.body.contains("<Code>ServiceUnavailable</Code>"), putHealth.body);
 
-      // Once traffic and readiness flip on: readiness returns 200 READY, S3 traffic reaches Jersey.
+      // Once traffic and readiness flip on: readiness and gated live aliases return 200; S3 traffic reaches Jersey.
       trafficEnabled.set(true);
       ready.set(true);
+      filter.releaseStartupGate(true);
+      for (String livePath : new String[]{"/-/live", "/health/live", "/minio/health/live"}) {
+        assertHttpResponse(addr, "GET", livePath, 200, "OK");
+      }
       for (String readyPath : new String[]{"/-/ready", "/health/ready", "/minio/health/ready"}) {
         assertHttpResponse(addr, "GET", readyPath, 200, "READY");
         assertHttpResponse(addr, "HEAD", readyPath, 200, null);
       }
+      // Exact match to overlapping domain s3.example.test must remain path-style and serve the health probe.
+      HttpResponse exactDomainHealth = sendRawHttpGet(addr, "/health/ready", "s3.example.test");
+      assertEquals(200, exactDomainHealth.status, exactDomainHealth.body);
+      assertEquals("READY", exactDomainHealth.body.trim());
+
       HttpResponse unauthS3 = sendRequest(addr, "GET", "/");
       assertEquals(403, unauthS3.status, unauthS3.body);
     } finally {
       OzoneConfigurationHolder.resetConfiguration();
     }
+  }
+
+  @Test
+  void localHealthFilterHoldsEarlyS3TrafficUntilStartupGateReleases() throws Exception {
+    OzoneConfiguration conf = newConf();
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+    AtomicBoolean trafficEnabled = new AtomicBoolean(false);
+    AtomicBoolean ready = new AtomicBoolean(false);
+    LocalS3HealthFilter filter = new LocalS3HealthFilter(
+        conf, trafficEnabled::get, ready::get, "secret-boot-token", 5_000L);
+
+    OzoneConfigurationHolder.resetConfiguration();
+    OzoneConfigurationHolder.setConfiguration(conf);
+    ExecutorService clientPool = Executors.newSingleThreadExecutor();
+    try (S3GatewayHttpServer server = new S3GatewayHttpServer(conf, "s3gateway", null, filter)) {
+      server.start();
+      InetSocketAddress addr = server.getHttpAddress();
+
+      // External request arrives while cluster is still starting; it waits instead of failing 503.
+      Future<HttpResponse> earlyCall = clientPool.submit(() -> sendRequest(addr, "GET", "/"));
+      // Readiness stays non-blocking 503 while external request is held.
+      assertHttpResponse(addr, "GET", "/-/ready", 503, "NOT READY");
+      assertFalse(earlyCall.isDone());
+
+      // Bootstrap token passes through once trafficEnabled flips, while external call still waits for startupGate.
+      trafficEnabled.set(true);
+      HttpResponse bootstrapResp = sendRequestWithHeaders(addr, "GET", "/",
+          LocalS3HealthFilter.LOCAL_BOOTSTRAP_HEADER, "secret-boot-token");
+      assertEquals(403, bootstrapResp.status, bootstrapResp.body);
+      assertFalse(earlyCall.isDone());
+
+      // Releasing the startup gate unblocks the held external call into Jersey cleanly.
+      ready.set(true);
+      filter.releaseStartupGate(true);
+      HttpResponse releasedResp = earlyCall.get(5, TimeUnit.SECONDS);
+      assertEquals(403, releasedResp.status, releasedResp.body);
+    } finally {
+      clientPool.shutdownNow();
+      OzoneConfigurationHolder.resetConfiguration();
+    }
+  }
+
+  @Test
+  void newlyConstructedGatewayIsNotReadyBeforeStart() throws Exception {
+    Gateway gateway = new Gateway();
+    assertFalse(gateway.isReady());
+
+    // Four-argument supplier-only overload must honor suppliers directly without waiting on a startup latch.
+    OzoneConfiguration conf = newConf();
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+    conf.setBoolean(S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false);
+    AtomicBoolean traffic = new AtomicBoolean(false);
+    AtomicBoolean ready = new AtomicBoolean(false);
+    gateway.getCmd().parseArgs();
+    try {
+      gateway.startEmbeddedForLocal(conf, null, traffic::get, ready::get);
+      InetSocketAddress addr = gateway.getHttpAddress();
+      assertFalse(gateway.isReady());
+      assertHttpResponse(addr, "GET", "/-/ready", 503, "NOT READY");
+      assertEquals(503, sendRequest(addr, "GET", "/").status);
+
+      traffic.set(true);
+      ready.set(true);
+      assertTrue(gateway.isReady());
+      assertHttpResponse(addr, "GET", "/-/ready", 200, "READY");
+      assertHttpResponse(addr, "GET", "/minio/health/live", 200, "OK");
+      assertEquals(403, sendRequest(addr, "GET", "/").status);
+    } finally {
+      gateway.stop();
+      OzoneConfigurationHolder.resetConfiguration();
+    }
+    assertFalse(gateway.isReady());
   }
 
   private static HttpResponse sendRawHttpGet(InetSocketAddress addr, String path, String hostHeader)

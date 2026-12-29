@@ -178,6 +178,10 @@ public final class ScmConfigKeys {
       "ozone.scm.client.bind.host";
   public static final String OZONE_SCM_CLIENT_BIND_HOST_DEFAULT =
       "0.0.0.0";
+  public static final String OZONE_SCM_GRPC_BIND_HOST_KEY =
+      "ozone.scm.grpc.bind.host";
+  public static final String OZONE_SCM_GRPC_BIND_HOST_DEFAULT =
+      "0.0.0.0";
 
   // Block service client
   public static final String OZONE_SCM_BLOCK_CLIENT_ADDRESS_KEY =

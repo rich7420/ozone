@@ -82,6 +82,10 @@ public final class RatisUtil {
     final String grpcPrefix = GrpcConfigKeys.PREFIX + ".";
     conf.getPropsMatchPrefixAndTrimPrefix(OZONE_SCM_HA_PREFIX + "." + grpcPrefix)
         .forEach((k, v) -> properties.set(grpcPrefix + k, v));
+    // Keep ozone.scm.ratis.port authoritative so raft.grpc.server.port cannot diverge from advertised SCM port.
+    GrpcConfigKeys.Server.setPort(properties, conf
+        .getInt(ScmConfigKeys.OZONE_SCM_RATIS_PORT_KEY,
+            ScmConfigKeys.OZONE_SCM_RATIS_PORT_DEFAULT));
     return properties;
   }
 

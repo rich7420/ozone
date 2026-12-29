@@ -40,6 +40,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.SplittableRandom;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
@@ -387,6 +388,89 @@ class TestLocalOzoneS3 {
     try (LocalOzoneCluster mismatched = new LocalOzoneCluster(mismatchConfig, conf)) {
       IOException ownerError = assertThrows(IOException.class, mismatched::start);
       assertTrue(ownerError.getMessage().contains("HTTP 403"), ownerError.getMessage());
+    }
+
+    // Start #4: requesting :fso on an existing OBS bucket fails clearly with actual vs requested layout.
+    LocalOzoneClusterConfig layoutConflictConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .setS3AccessKey("alice")
+        .setS3SecretKey("secretB-rotated")
+        .addBucket("app-data:fso")
+        .build();
+    try (LocalOzoneCluster layoutMismatch = new LocalOzoneCluster(layoutConflictConfig, conf)) {
+      IOException layoutError = assertThrows(IOException.class, layoutMismatch::start);
+      assertTrue(layoutError.getMessage().contains("app-data"), layoutError.getMessage());
+      assertTrue(layoutError.getMessage().contains("OBJECT_STORE"), layoutError.getMessage());
+      assertTrue(layoutError.getMessage().contains("fso"), layoutError.getMessage());
+    }
+  }
+
+  /**
+   * Exercises real local defaults without ClientConfigForTesting disabling PutBlock piggybacking,
+   * verifying 0B, small, chunk-boundary (4 MiB), and multi-chunk (5 MiB) object integrity across
+   * restart, as well as custom {@code ozone.s3g.volume.name} propagation into {@code OFS_URI}.
+   */
+  @Test
+  void localDefaultsExercisePutBlockPiggybackingAndCustomS3VolumeAcrossRestart() throws Exception {
+    Path dataDir = tempDir.resolve("local-ozone-s3-piggyback");
+    OzoneConfiguration conf = new OzoneConfiguration();
+    conf.set(OzoneConfigKeys.OZONE_S3_VOLUME_NAME, "customs3v");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .addBucket("piggy-obs:obs")
+        .addBucket("piggy-fso:fso")
+        .build();
+
+    SplittableRandom rng = new SplittableRandom(13L);
+    byte[] empty = new byte[0];
+    byte[] small = new byte[1024];
+    byte[] boundary4m = new byte[4 * 1024 * 1024];
+    byte[] multi5m = new byte[5 * 1024 * 1024];
+    rng.nextBytes(small);
+    rng.nextBytes(boundary4m);
+    rng.nextBytes(multi5m);
+    String smallHash = sha256Hex(small);
+    String boundaryHash = sha256Hex(boundary4m);
+    String multiHash = sha256Hex(multi5m);
+
+    try (LocalOzoneCluster cluster = new LocalOzoneCluster(config, conf)) {
+      LocalOzoneCluster.PreparedConfiguration prepared = cluster.prepareConfiguration();
+      assertTrue(prepared.getConfiguration().getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
+      assertTrue(prepared.getConfiguration().getBoolean(
+          LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
+      cluster.start();
+
+      assertEquals("ofs://127.0.0.1:" + cluster.getOmPort() + "/customs3v", cluster.getOfsUri());
+      assertEquals(BucketLayout.OBJECT_STORE, cluster.getS3BucketLayout("piggy-obs"));
+      assertEquals(BucketLayout.FILE_SYSTEM_OPTIMIZED, cluster.getS3BucketLayout("piggy-fso"));
+
+      try (S3Client s3 = s3Client(cluster.getS3Endpoint(),
+          LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY, LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY,
+          LocalOzoneClusterConfig.LOCAL_S3_REGION, null)) {
+        s3.putObject(b -> b.bucket("piggy-obs").key("empty"), RequestBody.fromBytes(empty));
+        s3.putObject(b -> b.bucket("piggy-obs").key("small"), RequestBody.fromBytes(small));
+        s3.putObject(b -> b.bucket("piggy-obs").key("boundary-4m"), RequestBody.fromBytes(boundary4m));
+        s3.putObject(b -> b.bucket("piggy-fso").key("dir/multi-5m"), RequestBody.fromBytes(multi5m));
+
+        assertEquals(0, s3.getObjectAsBytes(b -> b.bucket("piggy-obs").key("empty")).asByteArray().length);
+        assertEquals(smallHash, sha256Hex(s3.getObjectAsBytes(b -> b.bucket("piggy-obs").key("small")).asByteArray()));
+        assertEquals(boundaryHash,
+            sha256Hex(s3.getObjectAsBytes(b -> b.bucket("piggy-obs").key("boundary-4m")).asByteArray()));
+        assertEquals(multiHash,
+            sha256Hex(s3.getObjectAsBytes(b -> b.bucket("piggy-fso").key("dir/multi-5m")).asByteArray()));
+      }
+    }
+
+    try (LocalOzoneCluster restarted = new LocalOzoneCluster(config, conf)) {
+      restarted.start();
+      try (S3Client s3 = s3Client(restarted.getS3Endpoint(),
+          LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY, LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY,
+          LocalOzoneClusterConfig.LOCAL_S3_REGION, null)) {
+        assertEquals(0, s3.getObjectAsBytes(b -> b.bucket("piggy-obs").key("empty")).asByteArray().length);
+        assertEquals(smallHash, sha256Hex(s3.getObjectAsBytes(b -> b.bucket("piggy-obs").key("small")).asByteArray()));
+        assertEquals(boundaryHash,
+            sha256Hex(s3.getObjectAsBytes(b -> b.bucket("piggy-obs").key("boundary-4m")).asByteArray()));
+        assertEquals(multiHash,
+            sha256Hex(s3.getObjectAsBytes(b -> b.bucket("piggy-fso").key("dir/multi-5m")).asByteArray()));
+      }
     }
   }
 

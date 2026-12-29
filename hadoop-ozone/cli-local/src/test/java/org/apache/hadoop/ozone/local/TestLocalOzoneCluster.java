@@ -43,10 +43,13 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_READ_THR
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_READ_THREADPOOL_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_GRPC_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_RATIS_PORT_KEY;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_ADMIN_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_IPC_PORT;
@@ -121,6 +124,7 @@ import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.protocol.proto.StorageContainerLocationProtocolProtos.SafeModeRuleStatusProto;
 import org.apache.hadoop.hdds.scm.ha.RatisUtil;
 import org.apache.hadoop.hdds.server.http.HttpConfig;
+import org.apache.hadoop.ozone.container.replication.ReplicationServer;
 import org.apache.ratis.conf.RaftProperties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -590,8 +594,8 @@ class TestLocalOzoneCluster {
         conf.get(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE));
     assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
     assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
-    assertNull(conf.get(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY));
-    assertNull(conf.get(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY));
+    assertFalse(conf.getBoolean(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
+    assertFalse(conf.getBoolean(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
 
     OzoneConfiguration userSeed = new OzoneConfiguration();
     userSeed.set(OZONE_OM_HANDLER_COUNT_KEY, "16", "test-ozone-site.xml");
@@ -629,8 +633,34 @@ class TestLocalOzoneCluster {
         .setDurabilityMode(LocalOzoneClusterConfig.DurabilityMode.STANDARD)
         .build();
     OzoneConfiguration ephemeralStandardConf = prepare(ephemeralStandard).getConfiguration();
-    assertNull(ephemeralStandardConf.get(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY));
-    assertNull(ephemeralStandardConf.get(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY));
+    assertFalse(ephemeralStandardConf.getBoolean(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
+    assertFalse(ephemeralStandardConf.getBoolean(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
+
+    // Standard durability rejects user unsafe-flush=true before format ALWAYS deletes storage.
+    Path standardConflictDir = tempDir.resolve("standard-conflict");
+    Path standardMarker = writeMarker(standardConflictDir, "keep-standard");
+    OzoneConfiguration unsafeSeed = new OzoneConfiguration();
+    unsafeSeed.set(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true", "test-ozone-site.xml");
+    LocalOzoneClusterConfig standardAlways = LocalOzoneClusterConfig.builder(standardConflictDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setDurabilityMode(LocalOzoneClusterConfig.DurabilityMode.STANDARD)
+        .build();
+    IOException standardErr = assertPrepareFails(standardAlways, unsafeSeed);
+    assertMessageContains(standardErr, LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY);
+    assertTrue(Files.exists(standardMarker));
+
+    // Relaxed durability rejects mutually exclusive async-flush=true before format ALWAYS deletes storage.
+    Path relaxedConflictDir = tempDir.resolve("relaxed-conflict");
+    Path relaxedMarker = writeMarker(relaxedConflictDir, "keep-relaxed");
+    OzoneConfiguration asyncSeed = new OzoneConfiguration();
+    asyncSeed.set(LocalOzoneCluster.SCM_RATIS_LOG_ASYNC_FLUSH_KEY, "true", "test-ozone-site.xml");
+    LocalOzoneClusterConfig relaxedAlways = LocalOzoneClusterConfig.builder(relaxedConflictDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setDurabilityMode(LocalOzoneClusterConfig.DurabilityMode.RELAXED)
+        .build();
+    IOException relaxedErr = assertPrepareFails(relaxedAlways, asyncSeed);
+    assertMessageContains(relaxedErr, LocalOzoneCluster.SCM_RATIS_LOG_ASYNC_FLUSH_KEY);
+    assertTrue(Files.exists(relaxedMarker));
 
     LocalOzoneClusterConfig persistentRelaxed = LocalOzoneClusterConfig.builder(tempDir.resolve("persistent-relaxed"))
         .setDurabilityMode(LocalOzoneClusterConfig.DurabilityMode.RELAXED)
@@ -1768,17 +1798,25 @@ class TestLocalOzoneCluster {
     OzoneConfiguration dnConf = first.getDatanodeConfigurations().get(0);
 
     assertEquals("127.0.0.1", conf.get(OZONE_SCM_CLIENT_BIND_HOST_KEY));
+    assertEquals("127.0.0.1", conf.get(OZONE_SCM_GRPC_BIND_HOST_KEY));
     assertEquals("127.0.0.1", conf.get(OZONE_OM_HTTP_BIND_HOST_KEY));
     assertEquals("127.0.0.1", conf.get(LocalOzoneCluster.SCM_RATIS_GRPC_SERVER_HOST_KEY));
     assertEquals("127.0.0.1", conf.get(LocalOzoneCluster.OM_RATIS_GRPC_SERVER_HOST_KEY));
     assertEquals("127.0.0.1", dnConf.get(HDDS_DATANODE_CLIENT_BIND_HOST_KEY));
+    assertEquals("127.0.0.1", dnConf.get(HDDS_CONTAINER_IPC_BIND_HOST_KEY));
+    assertEquals("127.0.0.1", dnConf.getObject(ReplicationServer.ReplicationConfig.class).getBindHost());
     assertEquals("127.0.0.1", dnConf.get(LocalOzoneCluster.DN_RATIS_GRPC_SERVER_HOST_KEY));
     assertEquals("127.0.0.1", dnConf.get(LocalOzoneCluster.DN_RATIS_GRPC_CLIENT_HOST_KEY));
     assertEquals("127.0.0.1", dnConf.get(LocalOzoneCluster.DN_RATIS_GRPC_ADMIN_HOST_KEY));
     assertEquals("0.0.0.0", conf.get(OZONE_S3G_HTTP_BIND_HOST_KEY));
 
-    RaftProperties scmRaftProps = RatisUtil.newRaftProperties(conf);
+    // RatisUtil must preserve the authoritative ozone.scm.ratis.port over raft.grpc.server.port overrides.
+    OzoneConfiguration scmPortOverrideConf = new OzoneConfiguration(conf);
+    scmPortOverrideConf.setInt("ozone.scm.ha.raft.grpc.server.port", 65_432);
+    RaftProperties scmRaftProps = RatisUtil.newRaftProperties(scmPortOverrideConf);
     assertEquals("127.0.0.1", scmRaftProps.get("raft.grpc.server.host"));
+    assertEquals(Integer.toString(conf.getInt(OZONE_SCM_RATIS_PORT_KEY, 0)),
+        scmRaftProps.get("raft.grpc.server.port"));
 
     int ratisPort = dnConf.getInt(HDDS_CONTAINER_RATIS_IPC_PORT, 0);
     assertTrue(ratisPort > 0);
@@ -1797,9 +1835,13 @@ class TestLocalOzoneCluster {
     LocalOzoneClusterConfig legacyConfig = LocalOzoneClusterConfig.builder(legacyDir).build();
     prepare(legacyConfig);
     Properties legacyProps = loadPortState(legacyDir);
+    Set<Integer> usedLegacyPorts = new HashSet<>();
+    for (String key : legacyProps.stringPropertyNames()) {
+      usedLegacyPorts.add(Integer.parseInt(legacyProps.getProperty(key).trim()));
+    }
     int ipcPort = Integer.parseInt(legacyProps.getProperty("dn.0.ratis.ipc"));
-    int distinctAdminPort = ipcPort == 29_101 ? 29_103 : 29_101;
-    int distinctServerPort = ipcPort == 29_102 ? 29_104 : 29_102;
+    int distinctAdminPort = nextUnusedPort(usedLegacyPorts, 29_101);
+    int distinctServerPort = nextUnusedPort(usedLegacyPorts, distinctAdminPort + 1);
     legacyProps.setProperty("dn.0.ratis.admin", Integer.toString(distinctAdminPort));
     legacyProps.setProperty("dn.0.ratis.server", Integer.toString(distinctServerPort));
     try (OutputStream out = Files.newOutputStream(portStateFile(legacyDir))) {
@@ -1809,6 +1851,55 @@ class TestLocalOzoneCluster {
     assertEquals(ipcPort, legacyDnConf.getInt(HDDS_CONTAINER_RATIS_IPC_PORT, 0));
     assertEquals(distinctAdminPort, legacyDnConf.getInt(HDDS_CONTAINER_RATIS_ADMIN_PORT, 0));
     assertEquals(distinctServerPort, legacyDnConf.getInt(HDDS_CONTAINER_RATIS_SERVER_PORT, 0));
+  }
+
+  private static int nextUnusedPort(Set<Integer> used, int start) {
+    int candidate = start;
+    while (!used.add(candidate)) {
+      candidate++;
+    }
+    return candidate;
+  }
+
+  @Test
+  void s3DisplayHostTracksSpecificS3BindHostAndNoS3gIgnoresInvalidS3BindHost() throws Exception {
+    try (LocalOzoneCluster ipv6S3 = newCluster(LocalOzoneClusterConfig.builder(tempDir.resolve("s3-ipv6"))
+        .setHost("127.0.0.1")
+        .setS3BindHost("::1")
+        .build())) {
+      assertEquals("127.0.0.1", ipv6S3.getDisplayHost());
+      assertEquals("::1", ipv6S3.getS3DisplayHost());
+    }
+
+    try (LocalOzoneCluster specificS3 = newCluster(LocalOzoneClusterConfig.builder(tempDir.resolve("s3-specific"))
+        .setHost("127.0.0.1")
+        .setS3BindHost("127.0.0.2")
+        .build())) {
+      assertEquals("127.0.0.2", specificS3.getS3DisplayHost());
+    }
+
+    try (LocalOzoneCluster wildcardS3 = newCluster(LocalOzoneClusterConfig.builder(tempDir.resolve("s3-wildcard"))
+        .setHost("127.0.0.1")
+        .setS3BindHost("0.0.0.0")
+        .build())) {
+      assertEquals("127.0.0.1", wildcardS3.getS3DisplayHost());
+    }
+
+    try (LocalOzoneCluster wildcardIpv6 = newCluster(LocalOzoneClusterConfig.builder(tempDir.resolve("host-ipv6-any"))
+        .setHost("::")
+        .build())) {
+      assertEquals("::1", wildcardIpv6.getDisplayHost());
+      assertEquals("::1", wildcardIpv6.getS3DisplayHost());
+    }
+
+    // With --no-s3g, an unresolvable s3BindHost must not break SCM/OM dynamic port allocation.
+    LocalOzoneClusterConfig noS3gConfig = LocalOzoneClusterConfig.builder(tempDir.resolve("no-s3g-bad-s3-bind"))
+        .setS3gEnabled(false)
+        .setS3BindHost("nonexistent.invalid.s3.host.test")
+        .build();
+    LocalOzoneCluster.PreparedConfiguration prepared = prepare(noS3gConfig);
+    assertTrue(prepared.getScmPort() > 0);
+    assertTrue(prepared.getOmPort() > 0);
   }
 
   @Test
@@ -1894,6 +1985,18 @@ class TestLocalOzoneCluster {
 
     assertTrue(interruptedLatch.await(5, TimeUnit.SECONDS));
     assertTrue(cleanedUp.get());
+  }
+
+  @Test
+  void asyncServiceStartZeroTimeoutRunsCleanupAndShutsDownExecutor() throws Exception {
+    AtomicBoolean cleanedUp = new AtomicBoolean();
+    LocalOzoneCluster.AsyncServiceStart<String> started =
+        LocalOzoneCluster.AsyncServiceStart.launch("S3 Gateway", () -> "ready", () -> cleanedUp.set(true));
+
+    IOException error = assertThrows(IOException.class,
+        () -> started.await(Duration.ZERO, Duration.ofSeconds(10)));
+    assertMessageContains(error, "PT10S");
+    assertTrue(cleanedUp.get(), "expired await must still run cleanup and shut down executor");
   }
 
   @Test

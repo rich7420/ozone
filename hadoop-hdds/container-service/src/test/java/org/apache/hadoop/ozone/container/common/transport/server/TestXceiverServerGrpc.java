@@ -29,7 +29,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import org.apache.hadoop.hdds.HddsConfigKeys;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.scm.XceiverClientGrpc;
 import org.apache.hadoop.hdds.scm.pipeline.MockPipeline;
@@ -88,7 +87,7 @@ class TestXceiverServerGrpc {
   void serverHonorsDatanodeClientBindHost() throws Exception {
     OzoneConfiguration conf = new OzoneConfiguration();
     conf.setBoolean(OzoneConfigKeys.HDDS_CONTAINER_IPC_RANDOM_PORT, true);
-    conf.set(HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY, "127.0.0.1");
+    conf.set(OzoneConfigKeys.HDDS_CONTAINER_IPC_BIND_HOST_KEY, "127.0.0.1");
     Pipeline pipeline = MockPipeline.createSingleNodePipeline();
     ContainerDispatcher dispatcher = mock(ContainerDispatcher.class);
     ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
@@ -107,8 +106,9 @@ class TestXceiverServerGrpc {
     OzoneConfiguration conf = new OzoneConfiguration();
     ReplicationServer.ReplicationConfig replicationConfig = new ReplicationServer.ReplicationConfig();
     replicationConfig.setPort(0);
+    replicationConfig.setBindHost("127.0.0.1");
     ReplicationServer replicationServer = new ReplicationServer(
-        replicationConfig, new SecurityConfig(conf), null, mock(ContainerImporter.class), "test-dn-", "127.0.0.1");
+        replicationConfig, new SecurityConfig(conf), null, mock(ContainerImporter.class), "test-dn-");
     replicationServer.start();
     try {
       assertThat(listenHostAddresses(replicationServer.getPort())).containsOnly("127.0.0.1");

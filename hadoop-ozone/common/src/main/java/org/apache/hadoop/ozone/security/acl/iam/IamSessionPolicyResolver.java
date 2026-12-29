@@ -1140,7 +1140,7 @@ public final class IamSessionPolicyResolver {
         EnumSet.noneOf(ACLType.class)),
     GET_BUCKET_CORS("s3:GetBucketCORS", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
         EnumSet.noneOf(ACLType.class)),
-    GET_BUCKET_POLICY("s3:GetBucketPolicy", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ, READ_ACL),
+    GET_BUCKET_POLICY("s3:GetBucketPolicy", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
         EnumSet.noneOf(ACLType.class)),
     GET_BUCKET_OWNERSHIP_CONTROLS("s3:GetBucketOwnershipControls", ActionKind.BUCKET, EnumSet.of(READ),
         EnumSet.of(READ), EnumSet.noneOf(ACLType.class)),

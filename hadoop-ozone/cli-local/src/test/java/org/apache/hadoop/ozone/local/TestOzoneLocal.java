@@ -40,9 +40,11 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hdds.cli.GenericCli;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
@@ -418,6 +420,63 @@ class TestOzoneLocal {
     new CommandLine(noAuthIgnoresMinioSecret).setDefaultValueProvider(new RunCommandFallbackDefaults())
         .parseArgs("--no-s3-auth");
     assertFalse(noAuthIgnoresMinioSecret.resolveConfig().isS3AuthEnabled());
+
+    // MinIO fallback is atomic: setting only one half fails clearly naming both variables.
+    OzoneLocal.RunCommand minioUserOnly = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_MINIO_ROOT_USER.equals(name) ? "minioadmin" : null;
+      }
+    };
+    new CommandLine(minioUserOnly).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    IllegalArgumentException userOnlyError = assertThrows(IllegalArgumentException.class, minioUserOnly::resolveConfig);
+    assertTrue(userOnlyError.getMessage().contains(OzoneLocal.ENV_MINIO_ROOT_USER), userOnlyError.getMessage());
+    assertTrue(userOnlyError.getMessage().contains(OzoneLocal.ENV_MINIO_ROOT_PASSWORD), userOnlyError.getMessage());
+
+    OzoneLocal.RunCommand minioPasswordOnly = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_MINIO_ROOT_PASSWORD.equals(name) ? "miniosecret123" : null;
+      }
+    };
+    new CommandLine(minioPasswordOnly).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    IllegalArgumentException passOnlyError =
+        assertThrows(IllegalArgumentException.class, minioPasswordOnly::resolveConfig);
+    assertTrue(passOnlyError.getMessage().contains(OzoneLocal.ENV_MINIO_ROOT_USER), passOnlyError.getMessage());
+    assertTrue(passOnlyError.getMessage().contains(OzoneLocal.ENV_MINIO_ROOT_PASSWORD), passOnlyError.getMessage());
+
+    // Any Ozone credential disables MinIO fallback rather than silently mixing halves.
+    OzoneLocal.RunCommand ozoneAccessIgnoresMinioPassword = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        if (OzoneLocal.ENV_MINIO_ROOT_PASSWORD.equals(name)) {
+          return "ambient-minio-secret";
+        }
+        return null;
+      }
+    };
+    new CommandLine(ozoneAccessIgnoresMinioPassword).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--access-key", "ozone-only-user");
+    LocalOzoneClusterConfig noMix = ozoneAccessIgnoresMinioPassword.resolveConfig();
+    assertEquals("ozone-only-user", noMix.getS3AccessKey());
+    assertEquals(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, noMix.getS3SecretKey());
+
+    // Invalid MinIO credential names the offending environment variable.
+    OzoneLocal.RunCommand badMinioUser = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        if (OzoneLocal.ENV_MINIO_ROOT_USER.equals(name)) {
+          return "bad/minio/user";
+        }
+        if (OzoneLocal.ENV_MINIO_ROOT_PASSWORD.equals(name)) {
+          return "miniosecret123";
+        }
+        return null;
+      }
+    };
+    new CommandLine(badMinioUser).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    IllegalArgumentException badUserError = assertThrows(IllegalArgumentException.class, badMinioUser::resolveConfig);
+    assertTrue(badUserError.getMessage().contains(OzoneLocal.ENV_MINIO_ROOT_USER), badUserError.getMessage());
   }
 
   @Test
@@ -426,9 +485,10 @@ class TestOzoneLocal {
     assertEquals(Arrays.asList("warehouse", "raw", "plain"), config.getBuckets());
     assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.FSO, config.getBucketSpecs().get(0).getLayout());
     assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.OBS, config.getBucketSpecs().get(1).getLayout());
-    assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.OBS, config.getBucketSpecs().get(2).getLayout());
+    assertEquals(LocalOzoneClusterConfig.BucketLayoutMode.DEFAULT, config.getBucketSpecs().get(2).getLayout());
 
     assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data:obs", "--bucket", "data:fso"));
+    assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data", "--bucket", "data:fso"));
     assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data:legacy"));
     assertThrows(IllegalArgumentException.class, () -> resolve("--bucket", "data:"));
   }
@@ -447,7 +507,7 @@ class TestOzoneLocal {
 
       @Override
       int runChildCommand(List<String> cmd, Map<String, String> env,
-          LocalOzoneRuntime activeRuntime, OzoneLocal.PublishedEndpointFile publishedEndpointFile) {
+          AtomicReference<Process> activeChild, AtomicBoolean shutdownRequested) {
         capturedCmd.set(cmd);
         capturedEnv.set(env);
         return 7;
@@ -467,9 +527,79 @@ class TestOzoneLocal {
     assertEquals("http://127.0.0.1:9878", capturedEnv.get().get("S3_ENDPOINT"));
     assertEquals("http://127.0.0.1:9878", capturedEnv.get().get("AWS_ENDPOINT_URL_S3"));
     assertEquals("http://127.0.0.1:9878/-/ready", capturedEnv.get().get("S3_HEALTH_ENDPOINT"));
+    assertEquals(LocalOzoneClusterConfig.LOCAL_S3_REGION, capturedEnv.get().get("AWS_DEFAULT_REGION"));
     assertEquals("ofs://127.0.0.1:9862/s3v", capturedEnv.get().get("OFS_URI"));
     assertEquals("127.0.0.1:9862", capturedEnv.get().get("OM_RPC"));
     assertEquals("127.0.0.1:9860", capturedEnv.get().get("SCM_RPC"));
+    assertEquals(tempDir.resolve("exec-data").toAbsolutePath().normalize().toString(),
+        capturedEnv.get().get(OzoneLocal.ENV_DATA_DIR));
+    assertFalse(capturedEnv.get().containsKey("DATA_DIR"),
+        "exec must not clobber a child test suite's generic DATA_DIR env var");
+
+    // Inherited CI session tokens are stripped whenever local AWS credentials are injected.
+    Map<String, String> targetEnv = new HashMap<>();
+    targetEnv.put("AWS_SESSION_TOKEN", "stale-ci-token");
+    targetEnv.put("AWS_SECURITY_TOKEN", "stale-security-token");
+    targetEnv.put("DATA_DIR", "/keep/user/data");
+    OzoneLocal.ExecCommand.prepareChildEnvironment(targetEnv, capturedEnv.get());
+    assertFalse(targetEnv.containsKey("AWS_SESSION_TOKEN"));
+    assertFalse(targetEnv.containsKey("AWS_SECURITY_TOKEN"));
+    assertEquals("/keep/user/data", targetEnv.get("DATA_DIR"));
+    assertEquals(LocalOzoneClusterConfig.LOCAL_S3_REGION, targetEnv.get("AWS_DEFAULT_REGION"));
+  }
+
+  @Test
+  void execThroughRootOzoneLocalPreservesRawChildFlagsAndAtFiles(@TempDir Path tempDir) throws Exception {
+    Path atFile = tempDir.resolve("args.txt");
+    Files.writeString(atFile, "--expanded-should-not-happen\n", UTF_8);
+    StubRuntime runtime = new StubRuntime("127.0.0.1", 9860, 9862, "http://127.0.0.1:9878");
+    AtomicReference<List<String>> capturedCmd = new AtomicReference<>();
+    AtomicReference<LocalOzoneClusterConfig> capturedConfig = new AtomicReference<>();
+    OzoneLocal.ExecCommand customExec = new OzoneLocal.ExecCommand() {
+      @Override
+      LocalOzoneRuntime createRuntime(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration) {
+        capturedConfig.set(config);
+        return runtime;
+      }
+
+      @Override
+      int runChildCommand(List<String> cmd, Map<String, String> env,
+          AtomicReference<Process> activeChild, AtomicBoolean shutdownRequested) {
+        capturedCmd.set(cmd);
+        return 0;
+      }
+    };
+    CommandLine.IFactory factory = new CommandLine.IFactory() {
+      @Override
+      public <K> K create(Class<K> cls) throws Exception {
+        if (cls == OzoneLocal.ExecCommand.class) {
+          return cls.cast(customExec);
+        }
+        return CommandLine.defaultFactory().create(cls);
+      }
+    };
+    OzoneLocal local = new OzoneLocal(factory);
+
+    try (PrintStreamCapturer err = new SystemErrCapturer()) {
+      int code = local.execute(new String[] {
+          "exec", "--ephemeral", "--", "ls", "-al", "@" + atFile
+      });
+      assertEquals(0, code);
+      assertEquals(Arrays.asList("ls", "-al", "@" + atFile), capturedCmd.get());
+      assertEquals("", err.toString(), "root GenericCli preprocessor must not rewrite child -al");
+    }
+
+    // Without '--', exec stops parsing Ozone options at the first positional child command.
+    int codeNoSeparator = local.execute(new String[] {
+        "exec", "--ephemeral", "--no-s3-auth",
+        "aws", "s3api", "create-bucket", "--bucket", "child-bucket", "--region", "eu-west-1"
+    });
+    assertEquals(0, codeNoSeparator);
+    assertTrue(capturedConfig.get().isEphemeral());
+    assertFalse(capturedConfig.get().isS3AuthEnabled());
+    assertTrue(capturedConfig.get().getBuckets().isEmpty());
+    assertEquals(Arrays.asList("aws", "s3api", "create-bucket", "--bucket", "child-bucket", "--region", "eu-west-1"),
+        capturedCmd.get());
   }
 
   @Test

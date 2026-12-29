@@ -58,6 +58,10 @@ public final class OzoneConfigKeys {
       "hdds.container.ipc.random.port";
   public static final boolean HDDS_CONTAINER_IPC_RANDOM_PORT_DEFAULT =
       false;
+  public static final String HDDS_CONTAINER_IPC_BIND_HOST_KEY =
+      "hdds.container.ipc.bind.host";
+  public static final String HDDS_CONTAINER_IPC_BIND_HOST_DEFAULT =
+      "0.0.0.0";
 
   public static final String HDDS_CONTAINER_RATIS_DATASTREAM_RANDOM_PORT =
       "hdds.container.ratis.datastream.random.port";

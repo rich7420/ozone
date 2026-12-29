@@ -39,6 +39,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.apache.hadoop.ozone.s3.Gateway;
 
 /**
  * Provisions initial S3 buckets idempotently against the local S3 Gateway using AWS SigV4 over loopback HTTP.
@@ -63,11 +64,32 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
   private final String accessKey;
   private final String secretKey;
   private final String region;
+  private final String bootstrapToken;
 
   LocalS3BucketProvisioner(String accessKey, String secretKey, String region) {
+    this(accessKey, secretKey, region, null);
+  }
+
+  LocalS3BucketProvisioner(String accessKey, String secretKey, String region, String bootstrapToken) {
     this.accessKey = accessKey;
     this.secretKey = secretKey;
     this.region = region;
+    this.bootstrapToken = bootstrapToken;
+  }
+
+  @Override
+  public void verifyS3GatewayReachable(InetSocketAddress s3Address, String displayHost, Duration timeout)
+      throws IOException {
+    if (timeout.isZero() || timeout.isNegative()) {
+      throw new IOException("Timed out before verifying local S3 Gateway reachability.");
+    }
+    long startNanos = System.nanoTime();
+    RequestTarget target = new RequestTarget(s3Address, displayHost, startNanos, timeout);
+    int status = sendSignedRequest(target, "GET", "", null, EMPTY_BODY);
+    ensureWithinDeadline(startNanos, timeout, "/");
+    if (status != HttpURLConnection.HTTP_OK) {
+      throw new IOException("Local S3 Gateway readiness probe (GET /) failed with HTTP " + status + ".");
+    }
   }
 
   @Override
@@ -121,7 +143,7 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
     String urlHost = resolveRequestHost(target.s3Address, target.displayHost);
     int port = target.s3Address.getPort();
     String hostHeader = port == 80 ? urlHost : urlHost + ":" + port;
-    String canonicalUri = "/" + bucket;
+    String canonicalUri = bucket.isEmpty() ? "/" : "/" + bucket;
     URL url = URI.create("http://" + urlHost + ":" + port + canonicalUri).toURL();
 
     PayloadSpec payload = resolvePayloadSpec(body);
@@ -144,6 +166,9 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
       connection.setRequestProperty("x-amz-date", amzDate);
       if (expectedOwner != null) {
         connection.setRequestProperty(EXPECTED_BUCKET_OWNER_HEADER, expectedOwner);
+      }
+      if (bootstrapToken != null && !bootstrapToken.isEmpty()) {
+        connection.setRequestProperty(Gateway.LOCAL_BOOTSTRAP_HEADER, bootstrapToken);
       }
       connection.setRequestProperty("Authorization", authorization);
       if ("PUT".equals(method)) {

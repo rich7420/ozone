@@ -73,17 +73,11 @@ public class ReplicationServer {
   public ReplicationServer(ReplicationConfig replicationConfig,
       SecurityConfig secConf, CertificateClient caClient,
       ContainerImporter importer, String threadNamePrefix) {
-    this(replicationConfig, secConf, caClient, importer, threadNamePrefix, null);
-  }
-
-  public ReplicationServer(ReplicationConfig replicationConfig,
-      SecurityConfig secConf, CertificateClient caClient,
-      ContainerImporter importer, String threadNamePrefix, String bindHost) {
     this.secConf = secConf;
     this.caClient = caClient;
     this.importer = importer;
     this.port = replicationConfig.getPort();
-    this.bindHost = bindHost;
+    this.bindHost = replicationConfig.getBindHost();
 
     int replicationServerWorkers =
         replicationConfig.getReplicationMaxStreams();
@@ -281,6 +275,14 @@ public class ReplicationServer {
     )
     private int perVolumeStreamsLimit = PER_VOLUME_STREAMS_LIMIT_DEFAULT;
 
+    @Config(key = "hdds.datanode.replication.bind.host",
+        type = ConfigType.STRING,
+        defaultValue = WILDCARD_BIND_HOST,
+        tags = {DATANODE, MANAGEMENT},
+        description = "Bind host for the datanode container replication gRPC server."
+    )
+    private String bindHost = WILDCARD_BIND_HOST;
+
     public double getOutOfServiceFactor() {
       return outOfServiceFactor;
     }
@@ -295,6 +297,15 @@ public class ReplicationServer {
 
     public ReplicationConfig setPort(int portParam) {
       this.port = portParam;
+      return this;
+    }
+
+    public String getBindHost() {
+      return bindHost;
+    }
+
+    public ReplicationConfig setBindHost(String bindHostParam) {
+      this.bindHost = bindHostParam;
       return this;
     }
 

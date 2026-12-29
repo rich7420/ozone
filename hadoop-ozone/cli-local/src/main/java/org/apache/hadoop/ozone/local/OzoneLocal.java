@@ -35,17 +35,23 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.apache.hadoop.hdds.HddsUtils;
 import org.apache.hadoop.hdds.cli.AbstractSubcommand;
 import org.apache.hadoop.hdds.cli.GenericCli;
@@ -60,6 +66,8 @@ import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.IExitCodeGenerator;
 import picocli.CommandLine.ITypeConverter;
+import picocli.CommandLine.Model.CommandSpec;
+import picocli.CommandLine.Model.OptionSpec;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
@@ -147,12 +155,138 @@ public class OzoneLocal extends GenericCli {
   private static final String DEFAULT_ENDPOINT_FILE_VALUE = "${env:" + ENV_ENDPOINT_FILE + "}";
 
   public OzoneLocal() {
-    super();
+    this(CommandLine.defaultFactory());
   }
 
   OzoneLocal(CommandLine.IFactory factory) {
     super(factory);
+    CommandLine execCmd = getCmd().getSubcommands().get("exec");
+    if (execCmd != null) {
+      execCmd.setStopAtPositional(true);
+    }
   }
+
+  @Override
+  public int execute(String[] argv) {
+    if (argv == null || argv.length == 0) {
+      return super.execute(argv);
+    }
+    ExecArgSplit split = splitExecArguments(argv);
+    if (split == null) {
+      return super.execute(argv);
+    }
+    CommandLine execCmd = getCmd().getSubcommands().get("exec");
+    ExecCommand target = execCmd != null && execCmd.getCommand() instanceof ExecCommand
+        ? (ExecCommand) execCmd.getCommand() : null;
+    if (target == null) {
+      return super.execute(argv);
+    }
+    target.setRawCommand(split.childCommand);
+    try {
+      return super.execute(split.ozoneArgs);
+    } finally {
+      target.setRawCommand(null);
+    }
+  }
+
+  private ExecArgSplit splitExecArguments(String[] argv) {
+    CommandLine execCmd = getCmd().getSubcommands().get("exec");
+    if (execCmd == null) {
+      return null;
+    }
+    CommandSpec rootSpec = getCmd().getCommandSpec();
+    CommandSpec execSpec = execCmd.getCommandSpec();
+    int i = 0;
+    while (i < argv.length) {
+      String token = argv[i];
+      if (token == null || "--".equals(token)) {
+        return null;
+      }
+      if (token.startsWith("-")) {
+        int consumed = consumeOptionTokens(rootSpec, argv, i);
+        if (consumed <= 0) {
+          return null;
+        }
+        i += consumed;
+        continue;
+      }
+      if (!"exec".equals(token)) {
+        return null;
+      }
+      i++;
+      break;
+    }
+    if (i >= argv.length) {
+      return null;
+    }
+    while (i < argv.length) {
+      String token = argv[i];
+      if (token == null) {
+        return null;
+      }
+      if ("--".equals(token)) {
+        if (i + 1 >= argv.length) {
+          return null;
+        }
+        return buildExecArgSplit(argv, i, i + 1);
+      }
+      if (token.startsWith("-")) {
+        OptionSpec option = findOptionSpec(execSpec, token);
+        if (option != null && (option.usageHelp() || option.versionHelp())) {
+          return null;
+        }
+        int consumed = consumeOptionTokens(execSpec, argv, i);
+        if (consumed <= 0) {
+          return null;
+        }
+        i += consumed;
+        continue;
+      }
+      return buildExecArgSplit(argv, i, i);
+    }
+    return null;
+  }
+
+  private static ExecArgSplit buildExecArgSplit(String[] argv, int ozonePrefixEnd, int childStart) {
+    List<String> childCommand = Collections.unmodifiableList(
+        new ArrayList<>(Arrays.asList(argv).subList(childStart, argv.length)));
+    String[] ozoneArgs = new String[ozonePrefixEnd + 2];
+    System.arraycopy(argv, 0, ozoneArgs, 0, ozonePrefixEnd);
+    ozoneArgs[ozonePrefixEnd] = "--";
+    ozoneArgs[ozonePrefixEnd + 1] = "exec-target";
+    return new ExecArgSplit(ozoneArgs, childCommand);
+  }
+
+  private static OptionSpec findOptionSpec(CommandSpec spec, String token) {
+    int eq = token.indexOf('=');
+    String name = eq >= 0 ? token.substring(0, eq) : token;
+    OptionSpec exact = spec.findOption(name);
+    if (exact != null) {
+      return exact;
+    }
+    if (token.startsWith("-D") && token.length() > 2) {
+      return spec.findOption("-D");
+    }
+    return null;
+  }
+
+  private static int consumeOptionTokens(CommandSpec spec, String[] argv, int index) {
+    String token = argv[index];
+    int eq = token.indexOf('=');
+    OptionSpec option = findOptionSpec(spec, token);
+    if (option == null) {
+      return 0;
+    }
+    if (eq >= 0 || (token.startsWith("-D") && token.length() > 2)) {
+      return 1;
+    }
+    if (option.arity().min() > 0) {
+      return index + 1 < argv.length ? 2 : 0;
+    }
+    return 1;
+  }
+
+  private record ExecArgSplit(String[] ozoneArgs, List<String> childCommand) { }
 
   @Override
   public void setConfigurationPath(String configPath) {
@@ -444,12 +578,7 @@ public class OzoneLocal extends GenericCli {
         throw new IllegalArgumentException("Option --bucket requires S3 Gateway to be enabled.");
       }
       Path resolvedEndpointFile = resolveEndpointFile();
-      ResolvedCredential resolvedAccessKey = resolveAccessKey();
-      ResolvedCredential resolvedSecret = resolveSecretKey();
-      if (s3gEnabled && !s3AuthEnabled && resolvedSecret.explicit) {
-        throw new IllegalArgumentException(
-            "Options --secret-key / --secret-key-file cannot be combined with --no-s3-auth.");
-      }
+      ResolvedS3Credentials credentials = resolveS3Credentials();
 
       return LocalOzoneClusterConfig.builder(resolveDataDir())
           .setFormatMode(formatMode)
@@ -462,8 +591,8 @@ public class OzoneLocal extends GenericCli {
           .setS3gPort(s3gPort)
           .setS3gEnabled(s3gEnabled)
           .setS3AuthEnabled(s3AuthEnabled)
-          .setS3AccessKey(resolvedAccessKey.value, resolvedAccessKey.explicit)
-          .setS3SecretKey(resolvedSecret.value, resolvedSecret.explicit)
+          .setS3AccessKey(credentials.accessKey, credentials.accessKeyExplicit)
+          .setS3SecretKey(credentials.secretKey, credentials.secretKeyExplicit)
           .setS3Region(region)
           .setReconPort(reconPort)
           .setReconEnabled(reconEnabled)
@@ -475,54 +604,93 @@ public class OzoneLocal extends GenericCli {
           .build();
     }
 
-    private ResolvedCredential resolveAccessKey() {
-      if (isOptionMatched("--access-key") || isEnvSet(ENV_ACCESS_KEY)) {
-        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3AccessKey(accessKey), s3gEnabled);
-      }
-      if (s3gEnabled) {
-        String minioUser = envValue(ENV_MINIO_ROOT_USER);
-        if (minioUser != null && !minioUser.isEmpty()) {
-          return new ResolvedCredential(LocalOzoneClusterConfig.validateS3AccessKey(minioUser), true);
-        }
-      }
-      return new ResolvedCredential(accessKey, false);
-    }
-
-    private ResolvedCredential resolveSecretKey() {
+    private ResolvedS3Credentials resolveS3Credentials() {
+      boolean cliAccess = isOptionMatched("--access-key");
+      boolean envAccess = isEnvSet(ENV_ACCESS_KEY);
       boolean cliSecret = isOptionMatched("--secret-key");
       boolean cliSecretFile = isOptionMatched("--secret-key-file");
       if (cliSecret && cliSecretFile) {
         throw new IllegalArgumentException("Specify only one of --secret-key or --secret-key-file.");
       }
-      if (cliSecret) {
-        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3SecretKey(secretKey), true);
-      }
-      if (cliSecretFile) {
-        return new ResolvedCredential(readSecretKeyFile(secretKeyFile, "--secret-key-file"), true);
+      if (s3gEnabled && !s3AuthEnabled && (cliSecret || cliSecretFile)) {
+        throw new IllegalArgumentException(
+            "Options --secret-key / --secret-key-file cannot be combined with --no-s3-auth.");
       }
       if (!s3gEnabled || !s3AuthEnabled) {
-        // Ignore inherited environment secret variables when S3G or local S3 auth is disabled.
-        return new ResolvedCredential(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
+        String resolvedAccess = (cliAccess || envAccess)
+            ? LocalOzoneClusterConfig.validateS3AccessKey(accessKey) : accessKey;
+        String resolvedSecret = LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY;
+        boolean secretExplicit = false;
+        if (cliSecret) {
+          resolvedSecret = LocalOzoneClusterConfig.validateS3SecretKey(secretKey);
+          secretExplicit = true;
+        } else if (cliSecretFile) {
+          resolvedSecret = readSecretKeyFile(secretKeyFile, "--secret-key-file");
+          secretExplicit = true;
+        }
+        return new ResolvedS3Credentials(resolvedAccess, s3gEnabled && (cliAccess || envAccess),
+            resolvedSecret, secretExplicit);
       }
+
       String envSecret = envValue(ENV_SECRET_KEY);
       String envSecretFile = envValue(ENV_SECRET_KEY_FILE);
       boolean hasEnvSecret = envSecret != null && !envSecret.isEmpty();
       boolean hasEnvSecretFile = envSecretFile != null && !envSecretFile.isEmpty();
-      if (hasEnvSecret && hasEnvSecretFile) {
+      if (!cliSecret && !cliSecretFile && hasEnvSecret && hasEnvSecretFile) {
         throw new IllegalArgumentException(
             "Specify only one of " + ENV_SECRET_KEY + " or " + ENV_SECRET_KEY_FILE + ".");
       }
-      if (hasEnvSecret) {
-        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3SecretKey(envSecret), true);
+
+      boolean hasOzoneAccess = cliAccess || envAccess;
+      boolean hasOzoneSecret = cliSecret || cliSecretFile || hasEnvSecret || hasEnvSecretFile;
+      if (!hasOzoneAccess && !hasOzoneSecret) {
+        String minioUser = envValue(ENV_MINIO_ROOT_USER);
+        String minioPassword = envValue(ENV_MINIO_ROOT_PASSWORD);
+        boolean hasMinioUser = minioUser != null && !minioUser.isEmpty();
+        boolean hasMinioPassword = minioPassword != null && !minioPassword.isEmpty();
+        if (hasMinioUser != hasMinioPassword) {
+          throw new IllegalArgumentException("Set both " + ENV_MINIO_ROOT_USER + " and "
+              + ENV_MINIO_ROOT_PASSWORD + " together, or configure " + ENV_ACCESS_KEY + " / "
+              + ENV_SECRET_KEY + ".");
+        }
+        if (hasMinioUser) {
+          return new ResolvedS3Credentials(
+              validateCredentialFromSource(minioUser, ENV_MINIO_ROOT_USER, true), true,
+              validateCredentialFromSource(minioPassword, ENV_MINIO_ROOT_PASSWORD, false), true);
+        }
       }
-      if (hasEnvSecretFile) {
-        return new ResolvedCredential(readSecretKeyFile(envSecretFile, ENV_SECRET_KEY_FILE), true);
+
+      String resolvedAccess = hasOzoneAccess
+          ? LocalOzoneClusterConfig.validateS3AccessKey(accessKey) : accessKey;
+      String resolvedSecret;
+      boolean secretExplicit;
+      if (cliSecret) {
+        resolvedSecret = LocalOzoneClusterConfig.validateS3SecretKey(secretKey);
+        secretExplicit = true;
+      } else if (cliSecretFile) {
+        resolvedSecret = readSecretKeyFile(secretKeyFile, "--secret-key-file");
+        secretExplicit = true;
+      } else if (hasEnvSecret) {
+        resolvedSecret = validateCredentialFromSource(envSecret, ENV_SECRET_KEY, false);
+        secretExplicit = true;
+      } else if (hasEnvSecretFile) {
+        resolvedSecret = readSecretKeyFile(envSecretFile, ENV_SECRET_KEY_FILE);
+        secretExplicit = true;
+      } else {
+        resolvedSecret = LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY;
+        secretExplicit = false;
       }
-      String minioPassword = envValue(ENV_MINIO_ROOT_PASSWORD);
-      if (minioPassword != null && !minioPassword.isEmpty()) {
-        return new ResolvedCredential(LocalOzoneClusterConfig.validateS3SecretKey(minioPassword), true);
+      return new ResolvedS3Credentials(resolvedAccess, hasOzoneAccess, resolvedSecret, secretExplicit);
+    }
+
+    private static String validateCredentialFromSource(String value, String source, boolean isAccessKey) {
+      try {
+        return isAccessKey
+            ? LocalOzoneClusterConfig.validateS3AccessKey(value)
+            : LocalOzoneClusterConfig.validateS3SecretKey(value);
+      } catch (IllegalArgumentException ex) {
+        throw new IllegalArgumentException("Invalid value for " + source + ": " + ex.getMessage(), ex);
       }
-      return new ResolvedCredential(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
     }
 
     private static String readSecretKeyFile(String rawPath, String source) {
@@ -566,15 +734,8 @@ public class OzoneLocal extends GenericCli {
       return value != null && !value.isEmpty();
     }
 
-    private static final class ResolvedCredential {
-      private final String value;
-      private final boolean explicit;
-
-      private ResolvedCredential(String value, boolean explicit) {
-        this.value = value;
-        this.explicit = explicit;
-      }
-    }
+    private record ResolvedS3Credentials(String accessKey, boolean accessKeyExplicit,
+        String secretKey, boolean secretKeyExplicit) { }
 
     private List<String> resolveBuckets() {
       boolean cliSpecified = isOptionMatched("--bucket");
@@ -742,77 +903,235 @@ public class OzoneLocal extends GenericCli {
       description = "Start a local Ozone cluster, run a command with runtime env vars, and shut down on exit")
   static class ExecCommand extends RunCommand implements IExitCodeGenerator {
 
-    private static final long CHILD_TERMINATE_GRACE_SECONDS = 2L;
+    private static final long CHILD_TERMINATE_GRACE_SECONDS = 5L;
+    private static final long CHILD_FORCE_REAP_SECONDS = 2L;
+    private static final long STARTUP_UNWIND_WAIT_SECONDS = 15L;
 
     @Parameters(arity = "1..*", paramLabel = "COMMAND",
         description = "Command and arguments to execute (use '--' before command flags)")
     private List<String> command;
 
+    private List<String> rawCommand;
     private int exitCode;
+
+    void setRawCommand(List<String> rawCommand) {
+      this.rawCommand = rawCommand;
+    }
 
     @Override
     public Void call() throws Exception {
-      if (command == null || command.isEmpty() || command.get(0).isEmpty()) {
+      List<String> effectiveCommand = rawCommand != null ? rawCommand : command;
+      if (effectiveCommand == null || effectiveCommand.isEmpty() || effectiveCommand.get(0).isEmpty()) {
         throw new IllegalArgumentException("Command to execute must not be empty.");
       }
       LocalOzoneClusterConfig config = resolveConfig();
-      try (LocalOzoneRuntime runtime = createRuntime(config, getOzoneConf());
-          PublishedEndpointFile publishedEndpointFile = new PublishedEndpointFile(config.getEndpointFile())) {
-        start(runtime);
-        publishedEndpointFile.publish(runtime, config);
-        Map<String, String> env = PublishedEndpointFile.buildRuntimeEnvironment(runtime, config);
-        exitCode = runChildCommand(command, env, runtime, publishedEndpointFile);
-      }
-      return null;
-    }
+      LocalOzoneRuntime runtime = createRuntime(config, getOzoneConf());
+      PublishedEndpointFile publishedEndpointFile = new PublishedEndpointFile(config.getEndpointFile());
+      AtomicReference<Process> activeChild = new AtomicReference<>();
+      AtomicReference<Thread> startupThread = new AtomicReference<>();
+      CountDownLatch startupDone = new CountDownLatch(1);
+      AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+      AtomicBoolean teardownClaimed = new AtomicBoolean(false);
+      CountDownLatch teardownDone = new CountDownLatch(1);
+      AtomicReference<Exception> teardownFailure = new AtomicReference<>();
 
-    int runChildCommand(List<String> cmd, Map<String, String> env,
-        LocalOzoneRuntime runtime, PublishedEndpointFile publishedEndpointFile) throws Exception {
-      ProcessBuilder pb = new ProcessBuilder(cmd);
-      pb.environment().putAll(env);
-      pb.inheritIO();
-      Process process = pb.start();
+      Runnable teardown = () -> {
+        if (!teardownClaimed.compareAndSet(false, true)) {
+          awaitLatch(teardownDone);
+          return;
+        }
+        try {
+          Thread starting = startupThread.get();
+          if (starting != null && starting != Thread.currentThread()) {
+            starting.interrupt();
+            try {
+              if (!startupDone.await(STARTUP_UNWIND_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                LOG.warn("Timed out waiting for local Ozone startup thread to unwind before exec teardown.");
+              }
+            } catch (InterruptedException ex) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          Process child;
+          synchronized (activeChild) {
+            shutdownRequested.set(true);
+            child = activeChild.get();
+          }
+          destroyProcessTree(child);
+          try {
+            publishedEndpointFile.close();
+          } catch (Exception ex) {
+            LOG.warn("Failed to remove endpoint file", ex);
+            teardownFailure.compareAndSet(null, ex);
+          }
+          try {
+            runtime.close();
+          } catch (Exception ex) {
+            LOG.warn("Failed to close ozone local runtime", ex);
+            teardownFailure.compareAndSet(null, ex);
+          }
+        } finally {
+          teardownDone.countDown();
+        }
+      };
+
       Thread shutdownHook = new Thread(() -> {
-        destroyChildProcess(process);
-        try {
-          publishedEndpointFile.close();
-        } catch (Exception ex) {
-          LOG.warn("Failed to remove endpoint file", ex);
-        }
-        try {
-          runtime.close();
-        } catch (Exception ex) {
-          LOG.warn("Failed to close ozone local runtime", ex);
-        }
+        shutdownRequested.set(true);
+        teardown.run();
       }, "ozone-local-exec-shutdown");
       Runtime.getRuntime().addShutdownHook(shutdownHook);
+      Throwable primaryError = null;
       try {
-        return process.waitFor();
-      } catch (InterruptedException ex) {
-        destroyChildProcess(process);
-        Thread.currentThread().interrupt();
+        startupThread.set(Thread.currentThread());
+        try {
+          start(runtime);
+        } finally {
+          startupThread.set(null);
+          startupDone.countDown();
+        }
+        if (shutdownRequested.get()) {
+          throw new InterruptedException("Shutdown requested during local Ozone startup.");
+        }
+        publishedEndpointFile.publish(runtime, config);
+        Map<String, String> env = PublishedEndpointFile.buildExecEnvironment(runtime, config);
+        exitCode = runChildCommand(effectiveCommand, env, activeChild, shutdownRequested);
+      } catch (Throwable ex) {
+        primaryError = ex;
         throw ex;
       } finally {
+        // Keep the shutdown hook registered through ordinary teardown so SIGTERM mid-cleanup waits on teardownDone.
+        if (!shutdownRequested.get()) {
+          teardown.run();
+        } else {
+          awaitLatch(teardownDone);
+        }
         try {
           Runtime.getRuntime().removeShutdownHook(shutdownHook);
         } catch (IllegalStateException ignored) {
           // JVM shutdown is already in progress.
         }
+        Exception cleanupError = teardownFailure.get();
+        if (cleanupError != null && primaryError == null) {
+          throw cleanupError;
+        }
+      }
+      return null;
+    }
+
+    int runChildCommand(List<String> cmd, Map<String, String> env,
+        AtomicReference<Process> activeChild, AtomicBoolean shutdownRequested) throws Exception {
+      ProcessBuilder pb = new ProcessBuilder(cmd);
+      prepareChildEnvironment(pb.environment(), env);
+      pb.inheritIO();
+      Process process;
+      synchronized (activeChild) {
+        if (shutdownRequested.get()) {
+          throw new InterruptedException("Shutdown requested before starting child command.");
+        }
+        process = pb.start();
+        activeChild.set(process);
+      }
+      try {
+        return process.waitFor();
+      } catch (InterruptedException ex) {
+        destroyProcessTree(process);
+        Thread.currentThread().interrupt();
+        throw ex;
       }
     }
 
-    private static void destroyChildProcess(Process process) {
-      if (process == null || !process.isAlive()) {
+    static void prepareChildEnvironment(Map<String, String> targetEnv, Map<String, String> localEnv) {
+      if (localEnv.containsKey("AWS_ACCESS_KEY_ID")) {
+        // Strip inherited session tokens so CI assumed-role credentials do not fail local SigV4.
+        targetEnv.remove("AWS_SESSION_TOKEN");
+        targetEnv.remove("AWS_SECURITY_TOKEN");
+      }
+      targetEnv.putAll(localEnv);
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+      try {
+        latch.await();
+      } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
+      }
+    }
+
+    private static void destroyProcessTree(Process process) {
+      if (process == null) {
         return;
       }
-      process.destroy();
-      try {
-        if (!process.waitFor(CHILD_TERMINATE_GRACE_SECONDS, TimeUnit.SECONDS)) {
-          process.destroyForcibly();
+      Set<ProcessHandle> knownDescendants = new LinkedHashSet<>();
+      collectDescendants(process, knownDescendants);
+      for (ProcessHandle descendant : reverseList(knownDescendants)) {
+        descendant.destroy();
+      }
+      if (process.isAlive()) {
+        process.destroy();
+      }
+      long graceDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(CHILD_TERMINATE_GRACE_SECONDS);
+      while (process.isAlive() && System.nanoTime() < graceDeadlineNanos) {
+        collectDescendants(process, knownDescendants);
+        for (ProcessHandle descendant : reverseList(knownDescendants)) {
+          if (descendant.isAlive()) {
+            descendant.destroy();
+          }
         }
-      } catch (InterruptedException ex) {
+        long remainingMs = Math.max(1L,
+            Math.min(100L, TimeUnit.NANOSECONDS.toMillis(graceDeadlineNanos - System.nanoTime())));
+        try {
+          if (process.waitFor(remainingMs, TimeUnit.MILLISECONDS)) {
+            break;
+          }
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          break;
+        }
+      }
+      collectDescendants(process, knownDescendants);
+      for (ProcessHandle descendant : reverseList(knownDescendants)) {
+        if (descendant.isAlive()) {
+          descendant.destroyForcibly();
+        }
+      }
+      if (process.isAlive()) {
         process.destroyForcibly();
+      }
+      long reapDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(CHILD_FORCE_REAP_SECONDS);
+      awaitExitUntil(process.toHandle(), reapDeadlineNanos);
+      for (ProcessHandle descendant : reverseList(knownDescendants)) {
+        awaitExitUntil(descendant, reapDeadlineNanos);
+      }
+    }
+
+    private static void collectDescendants(Process process, Set<ProcessHandle> target) {
+      try {
+        process.descendants().forEach(target::add);
+      } catch (UnsupportedOperationException ignored) {
+        // Process tree inspection is optional on unsupported platforms.
+      }
+    }
+
+    private static List<ProcessHandle> reverseList(Set<ProcessHandle> handles) {
+      List<ProcessHandle> list = new ArrayList<>(handles);
+      Collections.reverse(list);
+      return list;
+    }
+
+    private static void awaitExitUntil(ProcessHandle handle, long deadlineNanos) {
+      if (!handle.isAlive()) {
+        return;
+      }
+      long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+      if (remainingMs <= 0L) {
+        return;
+      }
+      try {
+        handle.onExit().get(remainingMs, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();
+      } catch (Exception ignored) {
+        // Bounded reap deadline expired or handle exited concurrently.
       }
     }
 
@@ -937,8 +1256,17 @@ public class OzoneLocal extends GenericCli {
     }
 
     static Map<String, String> buildRuntimeEnvironment(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) {
+      return buildEnvironment(runtime, config, false);
+    }
+
+    static Map<String, String> buildExecEnvironment(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) {
+      return buildEnvironment(runtime, config, true);
+    }
+
+    private static Map<String, String> buildEnvironment(LocalOzoneRuntime runtime,
+        LocalOzoneClusterConfig config, boolean forChildExec) {
       Map<String, String> env = new LinkedHashMap<>();
-      env.put("DATA_DIR", config.getDataDir().toString());
+      env.put(forChildExec ? ENV_DATA_DIR : "DATA_DIR", config.getDataDir().toString());
       env.put("SCM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getScmPort()));
       env.put("OM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getOmPort()));
       env.put("OFS_URI", runtime.getOfsUri());
@@ -952,6 +1280,9 @@ public class OzoneLocal extends GenericCli {
         env.put("AWS_ACCESS_KEY_ID", config.getS3AccessKey());
         env.put("AWS_SECRET_ACCESS_KEY", config.getS3SecretKey());
         env.put("AWS_REGION", config.getS3Region());
+        if (forChildExec) {
+          env.put("AWS_DEFAULT_REGION", config.getS3Region());
+        }
       }
       if (config.isReconEnabled()) {
         env.put("RECON_ENDPOINT", runtime.getReconEndpoint());

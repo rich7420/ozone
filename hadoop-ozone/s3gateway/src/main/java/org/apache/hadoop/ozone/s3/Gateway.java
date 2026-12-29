@@ -67,6 +67,8 @@ import picocli.CommandLine.Command;
     mixinStandardHelpOptions = true)
 public class Gateway extends GenericCli implements Callable<Void> {
 
+  public static final String LOCAL_BOOTSTRAP_HEADER = LocalS3HealthFilter.LOCAL_BOOTSTRAP_HEADER;
+
   private static final Logger LOG = LoggerFactory.getLogger(Gateway.class);
 
   private S3GatewayHttpServer httpServer;
@@ -76,8 +78,10 @@ public class Gateway extends GenericCli implements Callable<Void> {
   private S3GatewayMetrics metrics;
   private S3GatewayVersionMetrics versionMetrics;
   private NettyMetrics nettyMetrics;
+  private volatile boolean started;
   private volatile boolean localHealthEndpointActive;
   private volatile BooleanSupplier localReadinessCheck;
+  private volatile LocalS3HealthFilter localHealthFilter;
 
   private final JvmPauseMonitor jvmPauseMonitor = newJvmPauseMonitor("S3G");
 
@@ -113,7 +117,7 @@ public class Gateway extends GenericCli implements Callable<Void> {
    * that own the gateway lifecycle (such as {@code ozone local}).
    */
   public void startEmbedded() throws Exception {
-    startEmbeddedInternal(getOzoneConf(), null, null, null);
+    startEmbeddedInternal(getOzoneConf(), null, null, null, null, 0L);
   }
 
   /**
@@ -125,24 +129,63 @@ public class Gateway extends GenericCli implements Callable<Void> {
    */
   public void startEmbeddedForLocal(OzoneConfiguration conf,
       @Nullable LocalS3AuthVerifier localAuthVerifier) throws Exception {
-    startEmbeddedForLocal(conf, localAuthVerifier, () -> true, () -> true);
+    startEmbeddedForLocal(conf, localAuthVerifier, () -> true, () -> true, null, 0L);
   }
 
   /**
    * Initializes and starts the S3 Gateway for {@code ozone local} with an optional in-memory
-   * SigV4 verifier and single-port headless health/readiness suppliers.
+   * SigV4 verifier and single-port headless health/readiness suppliers (supplier-driven gating
+   * with no startup-latch hold).
    */
   public void startEmbeddedForLocal(OzoneConfiguration conf,
       @Nullable LocalS3AuthVerifier localAuthVerifier,
       BooleanSupplier localTrafficEnabled,
       BooleanSupplier localReadinessSupplier) throws Exception {
+    startEmbeddedForLocal(conf, localAuthVerifier, localTrafficEnabled, localReadinessSupplier, null, 0L);
+  }
+
+  /**
+   * Initializes and starts the S3 Gateway for {@code ozone local} with an optional in-memory
+   * SigV4 verifier, single-port headless health/readiness suppliers, and an internal bootstrap
+   * token header used during bucket provisioning before external traffic is released.
+   */
+  public void startEmbeddedForLocal(OzoneConfiguration conf,
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      BooleanSupplier localTrafficEnabled,
+      BooleanSupplier localReadinessSupplier,
+      @Nullable String localBootstrapToken) throws Exception {
+    startEmbeddedForLocal(conf, localAuthVerifier, localTrafficEnabled, localReadinessSupplier,
+        localBootstrapToken, LocalS3HealthFilter.DEFAULT_STARTUP_HOLD_MILLIS);
+  }
+
+  /**
+   * Initializes and starts the S3 Gateway for {@code ozone local} with a caller-specified
+   * bounded startup-gate hold duration so early clients wait until startup finishes.
+   */
+  public void startEmbeddedForLocal(OzoneConfiguration conf,
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      BooleanSupplier localTrafficEnabled,
+      BooleanSupplier localReadinessSupplier,
+      @Nullable String localBootstrapToken,
+      long startupHoldMillis) throws Exception {
     Objects.requireNonNull(conf, "conf");
     Objects.requireNonNull(localTrafficEnabled, "localTrafficEnabled");
     Objects.requireNonNull(localReadinessSupplier, "localReadinessSupplier");
     validateLocalAuthConfiguration(conf, localAuthVerifier);
     OzoneConfigurationHolder.resetConfiguration();
     startEmbeddedInternal(new OzoneConfiguration(conf), localAuthVerifier, localTrafficEnabled,
-        localReadinessSupplier);
+        localReadinessSupplier, localBootstrapToken, startupHoldMillis);
+  }
+
+  /**
+   * Releases the local startup gate so external S3 requests waiting during parallel startup either
+   * proceed immediately ({@code succeeded=true}) or receive {@code 503 ServiceUnavailable}.
+   */
+  public void releaseLocalStartupGate(boolean succeeded) {
+    LocalS3HealthFilter filter = localHealthFilter;
+    if (filter != null) {
+      filter.releaseStartupGate(succeeded);
+    }
   }
 
   public static void validateLocalAuthConfiguration(OzoneConfiguration conf,
@@ -172,7 +215,9 @@ public class Gateway extends GenericCli implements Callable<Void> {
   private void startEmbeddedInternal(OzoneConfiguration ozoneConfiguration,
       @Nullable LocalS3AuthVerifier localAuthVerifier,
       @Nullable BooleanSupplier localTrafficEnabled,
-      @Nullable BooleanSupplier localReadinessSupplier) throws Exception {
+      @Nullable BooleanSupplier localReadinessSupplier,
+      @Nullable String localBootstrapToken,
+      long startupHoldMillis) throws Exception {
     OzoneConfigurationHolder.setConfiguration(ozoneConfiguration);
     TracingUtil.installMdcContextStorage();
     TracingUtil.initTracing("S3gateway", OzoneConfigurationHolder.configuration());
@@ -180,19 +225,21 @@ public class Gateway extends GenericCli implements Callable<Void> {
     loginS3GUser(OzoneConfigurationHolder.configuration());
     setHttpBaseDir(OzoneConfigurationHolder.configuration());
     setLifecycleTestMode(OzoneConfigurationHolder.configuration());
-    LocalS3HealthFilter localHealthFilter = null;
+    LocalS3HealthFilter healthFilter = null;
     if (localReadinessSupplier != null) {
       localHealthEndpointActive = true;
       localReadinessCheck = localReadinessSupplier;
       BooleanSupplier trafficGate = localTrafficEnabled != null ? localTrafficEnabled : () -> true;
-      localHealthFilter = new LocalS3HealthFilter(
-          OzoneConfigurationHolder.configuration(), trafficGate, this::isReady);
+      healthFilter = new LocalS3HealthFilter(
+          OzoneConfigurationHolder.configuration(), trafficGate, this::isReady,
+          localBootstrapToken, startupHoldMillis);
     } else {
       localHealthEndpointActive = false;
       localReadinessCheck = null;
     }
+    localHealthFilter = healthFilter;
     httpServer = new S3GatewayHttpServer(
-        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier, localHealthFilter);
+        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier, healthFilter);
     contentServer = new S3GatewayWebAdminServer(OzoneConfigurationHolder.configuration(), "s3g-web");
     stsServer = new S3STSHttpServer(OzoneConfigurationHolder.configuration(), "s3g-sts");
     metrics = S3GatewayMetrics.create(OzoneConfigurationHolder.configuration());
@@ -214,10 +261,13 @@ public class Gateway extends GenericCli implements Callable<Void> {
     httpServer.start();
     contentServer.start();
     stsServer.start();
+    started = true;
   }
 
   public void stop() throws Exception {
     LOG.info("Stopping Ozone S3 gateway");
+    started = false;
+    releaseLocalStartupGate(false);
     IOUtils.closeQuietly(httpServer, contentServer, stsServer);
     jvmPauseMonitor.stop();
     S3GatewayMetrics.unRegister();
@@ -292,7 +342,7 @@ public class Gateway extends GenericCli implements Callable<Void> {
   }
 
   public boolean isReady() {
-    if (!isWebAdminReady()) {
+    if (!started || !isWebAdminReady()) {
       return false;
     }
     BooleanSupplier localCheck = localReadinessCheck;
