@@ -240,11 +240,14 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       ) {
         context.setAction(S3GAction.CREATE_DIRECTORY);
         if (payloadType == S3ContentSha256Type.STREAMING_UNSIGNED_PAYLOAD_TRAILER
-            || payloadType == S3ContentSha256Type.STREAMING_AWS4_HMAC_SHA256_PAYLOAD_TRAILER
+            || payloadType.isHmacSignedStreaming()
             || payloadType.isEcdsaSignedStreaming()) {
-          // Reject unsupported payloads and verify trailer framing and checksum without a chunk signing key.
+          // Reject unsupported payloads and verify streaming framing, checksums, and local chunk signatures.
           S3ChunkInputStreamInfo info = getS3ChunkInputStreamInfo(body, length, amzDecodedLength, keyPath, false);
           multiDigestInputStream = info.getMultiDigestInputStream();
+          if (getVerifiedLocalS3Request() != null) {
+            attachChunkValidator(info, keyPath, null);
+          }
           validateContentLength(info.getEffectiveLength(), 0, keyPath).run();
           S3ObjectWriteGuard.verifyChunksComplete(multiDigestInputStream);
         }
@@ -264,7 +267,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
           length, amzDecodedLength, keyPath);
       multiDigestInputStream = chunkInputStreamInfo.getMultiDigestInputStream();
       length = chunkInputStreamInfo.getEffectiveLength();
-      final boolean wantDerivedKey = chunkInputStreamInfo.isChunkSignatureVerificationRequired();
+      final boolean wantDerivedKey = requiresOmDerivedKey(chunkInputStreamInfo);
 
       Map<String, String> customMetadata = getObjectMetadataFromRequest();
       ServerSideEncryption.putAlgorithm(customMetadata, sseHeaders);

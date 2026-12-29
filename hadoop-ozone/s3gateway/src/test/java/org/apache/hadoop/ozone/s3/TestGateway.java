@@ -21,6 +21,7 @@ import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.assertErrorR
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.assertSucceeds;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_ARGUMENT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -30,7 +31,9 @@ import java.util.logging.Handler;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
 import javax.ws.rs.core.Response;
+import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
+import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.client.BucketArgs;
 import org.apache.hadoop.ozone.client.OzoneClient;
 import org.apache.hadoop.ozone.client.OzoneClientStub;
@@ -38,7 +41,10 @@ import org.apache.hadoop.ozone.om.helpers.OmLCExpiration;
 import org.apache.hadoop.ozone.s3.endpoint.BucketEndpoint;
 import org.apache.hadoop.ozone.s3.endpoint.EndpointBuilder;
 import org.apache.hadoop.ozone.s3.endpoint.S3LifecycleConfiguration;
+import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.hadoop.ozone.s3.util.S3Consts;
+import org.apache.hadoop.ozone.s3secret.S3SecretConfigKeys;
+import org.apache.hadoop.ozone.s3sts.S3STSConfigKeys;
 import org.apache.ozone.test.GenericTestUtils.LogCapturer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -135,5 +141,37 @@ public class TestGateway {
     for (Handler handler : rootLogger.getHandlers()) {
       rootLogger.removeHandler(handler);
     }
+  }
+
+  @Test
+  void localAuthVerifierValidationFailsClosedOnSecurityStsOrSecretHttp() {
+    LocalS3AuthVerifier verifier = new LocalS3AuthVerifier("admin", "secret", "us-east-1");
+    OzoneConfiguration base = new OzoneConfiguration();
+    Gateway.validateLocalAuthConfiguration(base, verifier);
+    Gateway.validateLocalAuthConfiguration(base, null);
+
+    OzoneConfiguration securityEnabled = new OzoneConfiguration();
+    securityEnabled.setBoolean(OzoneConfigKeys.OZONE_SECURITY_ENABLED_KEY, true);
+    assertThatThrownBy(() -> Gateway.validateLocalAuthConfiguration(securityEnabled, verifier))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("ozone.security.enabled");
+
+    OzoneConfiguration kerberosAuth = new OzoneConfiguration();
+    kerberosAuth.set(CommonConfigurationKeysPublic.HADOOP_SECURITY_AUTHENTICATION, "kerberos");
+    assertThatThrownBy(() -> Gateway.validateLocalAuthConfiguration(kerberosAuth, verifier))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("SIMPLE");
+
+    OzoneConfiguration stsEnabled = new OzoneConfiguration();
+    stsEnabled.setBoolean(S3STSConfigKeys.OZONE_S3G_STS_HTTP_ENABLED_KEY, true);
+    assertThatThrownBy(() -> Gateway.validateLocalAuthConfiguration(stsEnabled, verifier))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(S3STSConfigKeys.OZONE_S3G_STS_HTTP_ENABLED_KEY);
+
+    OzoneConfiguration secretEnabled = new OzoneConfiguration();
+    secretEnabled.setBoolean(S3SecretConfigKeys.OZONE_S3G_SECRET_HTTP_ENABLED_KEY, true);
+    assertThatThrownBy(() -> Gateway.validateLocalAuthConfiguration(secretEnabled, verifier))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(S3SecretConfigKeys.OZONE_S3G_SECRET_HTTP_ENABLED_KEY);
   }
 }

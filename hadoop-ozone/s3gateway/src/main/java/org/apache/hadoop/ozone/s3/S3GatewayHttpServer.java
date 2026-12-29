@@ -17,9 +17,11 @@
 
 package org.apache.hadoop.ozone.s3;
 
+import jakarta.annotation.Nullable;
 import java.io.IOException;
 import org.apache.hadoop.hdds.conf.MutableConfigurationSource;
 import org.apache.hadoop.hdds.server.http.BaseHttpServer;
+import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 
 /**
  * Http server to provide S3-compatible API.
@@ -31,11 +33,26 @@ public class S3GatewayHttpServer extends BaseHttpServer {
    */
   public static final int FILTER_PRIORITY_DO_AFTER = 50;
 
+  /**
+   * ServletContext attribute holding an in-memory {@link LocalS3AuthVerifier} when
+   * started embedded by {@code ozone local}. Never populated by standalone {@code ozone s3g}.
+   */
+  static final String LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE =
+      "org.apache.hadoop.ozone.s3.localAuthVerifier";
+
   public S3GatewayHttpServer(MutableConfigurationSource conf, String name)
       throws IOException {
+    this(conf, name, null);
+  }
+
+  S3GatewayHttpServer(MutableConfigurationSource conf, String name,
+      @Nullable LocalS3AuthVerifier localAuthVerifier) throws IOException {
     super(conf, name);
     if (isEnabled()) {
       WeldCdiIntegration.enable(getWebAppContext(), name);
+      if (localAuthVerifier != null) {
+        getWebAppContext().setAttribute(LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE, localAuthVerifier);
+      }
     }
   }
 
@@ -51,6 +68,11 @@ public class S3GatewayHttpServer extends BaseHttpServer {
 
   @Override
   protected boolean shouldAllowEncodedDotSegments() {
+    return true;
+  }
+
+  @Override
+  protected boolean shouldUseCaseSensitiveHeaderCache() {
     return true;
   }
 

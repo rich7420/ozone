@@ -301,6 +301,7 @@ public final class HttpServer2 implements FilterContainer {
     private boolean skipDefaultApps;
     private boolean allowAmbiguousUri;
     private boolean allowEncodedDotSegments;
+    private boolean headerCacheCaseSensitive;
 
     public Builder setName(String serverName) {
       this.name = serverName;
@@ -535,6 +536,17 @@ public final class HttpServer2 implements FilterContainer {
       return this;
     }
 
+    /**
+     * Enable case-sensitive matching for Jetty's HTTP header value cache so
+     * cached entries (for example {@code Content-Type: text/plain; charset=utf-8})
+     * do not rewrite wire header casing such as {@code charset=UTF-8} before
+     * AWS SigV4 verification inspects request headers.
+     */
+    public Builder headerCacheCaseSensitive(boolean value) {
+      this.headerCacheCaseSensitive = value;
+      return this;
+    }
+
     public HttpServer2 build() throws IOException {
       Objects.requireNonNull(name, "name is not set");
       Preconditions.checkState(!endpoints.isEmpty(), "No endpoints specified");
@@ -579,6 +591,9 @@ public final class HttpServer2 implements FilterContainer {
         httpConfig.setUriCompliance(OZONE_S3_URI_COMPLIANCE);
       } else if (allowAmbiguousUri) {
         httpConfig.setUriCompliance(OZONE_AMBIGUOUS_URI_COMPLIANCE);
+      }
+      if (headerCacheCaseSensitive) {
+        httpConfig.setHeaderCacheCaseSensitive(true);
       }
 
       int backlogSize = conf.getInt(HTTP_SOCKET_BACKLOG_SIZE_KEY,

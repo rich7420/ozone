@@ -141,7 +141,7 @@ final class MultipartUploadPart {
       boolean enableEC) throws IOException {
     final MultiDigestInputStream multiDigestInputStream = chunkInputStreamInfo.getMultiDigestInputStream();
     final long expectedLength = chunkInputStreamInfo.getEffectiveLength();
-    final boolean wantDerivedKey = chunkInputStreamInfo.isChunkSignatureVerificationRequired();
+    final boolean wantDerivedKey = endpoint.requiresOmDerivedKey(chunkInputStreamInfo);
 
     if (endpoint.isDatastreamEnabled() && !enableEC) {
       perf.appendStreamMode();

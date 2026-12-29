@@ -50,6 +50,11 @@ public class S3STSHttpServer extends BaseHttpServer {
   }
 
   @Override
+  protected boolean shouldUseCaseSensitiveHeaderCache() {
+    return true;
+  }
+
+  @Override
   protected String getHttpAddressKey() {
     return OZONE_S3G_STS_HTTP_ADDRESS_KEY;
   }

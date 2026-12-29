@@ -186,11 +186,8 @@ public class AWSSignatureProcessor implements SignatureProcessor {
 
   private String getPayloadHash(Map<String, String> headers, SignatureInfo signatureInfo)
       throws OS3Exception, NoSuchAlgorithmException, IOException {
-    if (signatureInfo.getVersion() == Version.NONE) {
+    if (signatureInfo.getVersion() == Version.NONE || signatureInfo.getVersion() == Version.V2) {
       return null;
-    }
-    if (signatureInfo.getVersion() == Version.V2) {
-      throw S3ErrorTable.newError(S3_AUTHINFO_CREATION_ERROR);
     }
     if ("s3".equals(signatureInfo.getService())) {
       if (!signatureInfo.isSignPayload()) {

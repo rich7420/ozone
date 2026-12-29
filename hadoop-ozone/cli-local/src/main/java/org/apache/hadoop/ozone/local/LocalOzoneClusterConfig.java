@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Configuration for a local Ozone cluster runtime.
@@ -48,6 +49,7 @@ public final class LocalOzoneClusterConfig {
   static final String DEFAULT_DATANODES_VALUE = "1";
   static final String DEFAULT_PORT_VALUE = "0";
   static final String DEFAULT_S3G_ENABLED_VALUE = "true";
+  static final String DEFAULT_S3_AUTH_ENABLED_VALUE = "true";
   static final String DEFAULT_RECON_ENABLED_VALUE = "false";
   static final String DEFAULT_EPHEMERAL_VALUE = "false";
   static final String DEFAULT_STARTUP_TIMEOUT_VALUE = "PT2M";
@@ -66,16 +68,20 @@ public final class LocalOzoneClusterConfig {
   static final int DEFAULT_PORT = Integer.parseInt(DEFAULT_PORT_VALUE);
   static final boolean DEFAULT_S3G_ENABLED =
       Boolean.parseBoolean(DEFAULT_S3G_ENABLED_VALUE);
+  static final boolean DEFAULT_S3_AUTH_ENABLED =
+      Boolean.parseBoolean(DEFAULT_S3_AUTH_ENABLED_VALUE);
   static final boolean DEFAULT_RECON_ENABLED =
       Boolean.parseBoolean(DEFAULT_RECON_ENABLED_VALUE);
   static final boolean DEFAULT_EPHEMERAL =
       Boolean.parseBoolean(DEFAULT_EPHEMERAL_VALUE);
   static final Duration DEFAULT_STARTUP_TIMEOUT =
       Duration.parse(DEFAULT_STARTUP_TIMEOUT_VALUE);
-  // Printed for S3 clients; not checked while security is off.
   static final String LOCAL_S3_ACCESS_KEY = "admin";
   static final String LOCAL_S3_SECRET_KEY = "admin123";
   static final String LOCAL_S3_REGION = "us-east-1";
+
+  private static final Pattern ACCESS_KEY_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,128}$");
+  private static final Pattern REGION_PATTERN = Pattern.compile("^[a-z0-9-]{1,64}$");
 
   private final Path dataDir;
   private final FormatMode formatMode;
@@ -86,6 +92,12 @@ public final class LocalOzoneClusterConfig {
   private final int omPort;
   private final int s3gPort;
   private final boolean s3gEnabled;
+  private final boolean s3AuthEnabled;
+  private final String s3AccessKey;
+  private final String s3SecretKey;
+  private final String s3Region;
+  private final boolean s3AccessKeyExplicit;
+  private final boolean s3SecretKeyExplicit;
   private final int reconPort;
   private final boolean reconEnabled;
   private final boolean ephemeral;
@@ -100,12 +112,18 @@ public final class LocalOzoneClusterConfig {
     formatMode = Objects.requireNonNull(builder.formatMode, "formatMode");
     datanodes = builder.datanodes;
     host = Objects.requireNonNull(builder.host, "host");
-    // Defaults to host rather than WILDCARD_HOST: the local runtime runs without security by default.
+    // Defaults to host rather than WILDCARD_HOST: the local runtime binds loopback by default.
     bindHost = builder.bindHost != null ? builder.bindHost : host;
     scmPort = builder.scmPort;
     omPort = builder.omPort;
     s3gPort = builder.s3gPort;
     s3gEnabled = builder.s3gEnabled;
+    s3AuthEnabled = builder.s3AuthEnabled;
+    s3AccessKey = validateS3AccessKey(builder.s3AccessKey);
+    s3SecretKey = validateS3SecretKey(builder.s3SecretKey);
+    s3Region = validateS3Region(builder.s3Region);
+    s3AccessKeyExplicit = builder.s3AccessKeyExplicit;
+    s3SecretKeyExplicit = builder.s3SecretKeyExplicit;
     reconPort = builder.reconPort;
     reconEnabled = builder.reconEnabled;
     ephemeral = builder.ephemeral;
@@ -114,6 +132,32 @@ public final class LocalOzoneClusterConfig {
     buckets = normalizeBuckets(builder.buckets);
     endpointFile = builder.endpointFile != null
         ? builder.endpointFile.toAbsolutePath().normalize() : null;
+  }
+
+  static String validateS3AccessKey(String accessKey) {
+    if (accessKey == null || !ACCESS_KEY_PATTERN.matcher(accessKey).matches()) {
+      throw new IllegalArgumentException(
+          "Local S3 access key must be 1 to 128 characters matching [A-Za-z0-9._-].");
+    }
+    return accessKey;
+  }
+
+  static String validateS3SecretKey(String secretKey) {
+    if (secretKey == null || secretKey.isEmpty()) {
+      throw new IllegalArgumentException("Local S3 secret key must not be empty.");
+    }
+    if (secretKey.indexOf('\n') >= 0 || secretKey.indexOf('\r') >= 0 || secretKey.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Local S3 secret key must not contain control characters.");
+    }
+    return secretKey;
+  }
+
+  static String validateS3Region(String region) {
+    if (region == null || !REGION_PATTERN.matcher(region).matches()) {
+      throw new IllegalArgumentException(
+          "Local S3 region must be 1 to 64 lowercase characters matching [a-z0-9-].");
+    }
+    return region;
   }
 
   private static List<String> normalizeBuckets(List<String> rawBuckets) {
@@ -176,6 +220,37 @@ public final class LocalOzoneClusterConfig {
    */
   public boolean isS3gEnabled() {
     return s3gEnabled;
+  }
+
+  /**
+   * Returns whether the local S3 Gateway enforces AWS SigV4 credentials in memory.
+   */
+  public boolean isS3AuthEnabled() {
+    return s3AuthEnabled;
+  }
+
+  public String getS3AccessKey() {
+    return s3AccessKey;
+  }
+
+  public String getS3SecretKey() {
+    return s3SecretKey;
+  }
+
+  public String getS3Region() {
+    return s3Region;
+  }
+
+  boolean isS3SecretKeyExplicit() {
+    return s3SecretKeyExplicit;
+  }
+
+  boolean hasExplicitS3Credentials() {
+    return s3AccessKeyExplicit || s3SecretKeyExplicit;
+  }
+
+  boolean isUsingDefaultS3Credentials() {
+    return LOCAL_S3_ACCESS_KEY.equals(s3AccessKey) && LOCAL_S3_SECRET_KEY.equals(s3SecretKey);
   }
 
   /**
@@ -274,6 +349,12 @@ public final class LocalOzoneClusterConfig {
     private int omPort = DEFAULT_PORT;
     private int s3gPort = DEFAULT_PORT;
     private boolean s3gEnabled = DEFAULT_S3G_ENABLED;
+    private boolean s3AuthEnabled = DEFAULT_S3_AUTH_ENABLED;
+    private String s3AccessKey = LOCAL_S3_ACCESS_KEY;
+    private String s3SecretKey = LOCAL_S3_SECRET_KEY;
+    private String s3Region = LOCAL_S3_REGION;
+    private boolean s3AccessKeyExplicit;
+    private boolean s3SecretKeyExplicit;
     private int reconPort = DEFAULT_PORT;
     private boolean reconEnabled = DEFAULT_RECON_ENABLED;
     private boolean ephemeral = DEFAULT_EPHEMERAL;
@@ -322,6 +403,36 @@ public final class LocalOzoneClusterConfig {
 
     public Builder setS3gEnabled(boolean value) {
       s3gEnabled = value;
+      return this;
+    }
+
+    public Builder setS3AuthEnabled(boolean value) {
+      s3AuthEnabled = value;
+      return this;
+    }
+
+    public Builder setS3AccessKey(String value) {
+      return setS3AccessKey(value, true);
+    }
+
+    Builder setS3AccessKey(String value, boolean explicit) {
+      s3AccessKey = value;
+      s3AccessKeyExplicit = explicit;
+      return this;
+    }
+
+    public Builder setS3SecretKey(String value) {
+      return setS3SecretKey(value, true);
+    }
+
+    Builder setS3SecretKey(String value, boolean explicit) {
+      s3SecretKey = value;
+      s3SecretKeyExplicit = explicit;
+      return this;
+    }
+
+    public Builder setS3Region(String value) {
+      s3Region = value;
       return this;
     }
 

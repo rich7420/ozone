@@ -22,10 +22,15 @@ import static org.apache.hadoop.hdds.server.http.HttpServer2.setHttpBaseDir;
 import static org.apache.hadoop.ozone.conf.OzoneServiceConfig.DEFAULT_SHUTDOWN_HOOK_PRIORITY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_KERBEROS_KEYTAB_FILE_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_KERBEROS_PRINCIPAL_KEY;
+import static org.apache.hadoop.ozone.s3secret.S3SecretConfigKeys.OZONE_S3G_SECRET_HTTP_ENABLED_KEY;
+import static org.apache.hadoop.ozone.s3secret.S3SecretConfigKeys.OZONE_S3G_SECRET_HTTP_ENABLED_KEY_DEFAULT;
+import static org.apache.hadoop.ozone.s3sts.S3STSConfigKeys.OZONE_S3G_STS_HTTP_ENABLED_KEY;
 
 import com.google.common.annotations.VisibleForTesting;
+import jakarta.annotation.Nullable;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.Objects;
 import java.util.concurrent.Callable;
 import org.apache.hadoop.hdds.cli.GenericCli;
 import org.apache.hadoop.hdds.cli.HddsVersionProvider;
@@ -39,6 +44,7 @@ import org.apache.hadoop.ozone.OzoneSecurityUtil;
 import org.apache.hadoop.ozone.om.helpers.OmLCExpiration;
 import org.apache.hadoop.ozone.s3.metrics.S3GatewayMetrics;
 import org.apache.hadoop.ozone.s3.metrics.S3GatewayVersionMetrics;
+import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.hadoop.ozone.util.OzoneNetUtils;
 import org.apache.hadoop.ozone.util.OzoneVersionInfo;
 import org.apache.hadoop.ozone.util.ShutdownHookManager;
@@ -104,7 +110,50 @@ public class Gateway extends GenericCli implements Callable<Void> {
    * that own the gateway lifecycle (such as {@code ozone local}).
    */
   public void startEmbedded() throws Exception {
-    OzoneConfiguration ozoneConfiguration = getOzoneConf();
+    startEmbeddedInternal(getOzoneConf(), null);
+  }
+
+  /**
+   * Initializes and starts the S3 Gateway for {@code ozone local} with an optional in-memory
+   * SigV4 verifier attached only to the S3 HTTP server's {@code ServletContext}.
+   *
+   * <p>Fails closed before opening any listener if the configuration enables Ozone security,
+   * non-SIMPLE Hadoop authentication, STS HTTP, or S3 secret HTTP alongside a local verifier.
+   */
+  public void startEmbeddedForLocal(OzoneConfiguration conf,
+      @Nullable LocalS3AuthVerifier localAuthVerifier) throws Exception {
+    Objects.requireNonNull(conf, "conf");
+    validateLocalAuthConfiguration(conf, localAuthVerifier);
+    OzoneConfigurationHolder.resetConfiguration();
+    startEmbeddedInternal(new OzoneConfiguration(conf), localAuthVerifier);
+  }
+
+  public static void validateLocalAuthConfiguration(OzoneConfiguration conf,
+      @Nullable LocalS3AuthVerifier localAuthVerifier) {
+    if (localAuthVerifier == null) {
+      return;
+    }
+    if (OzoneSecurityUtil.isSecurityEnabled(conf)) {
+      throw new IllegalStateException(
+          "Local S3 SigV4 verifier cannot be used when ozone.security.enabled is true.");
+    }
+    if (SecurityUtil.getAuthenticationMethod(conf) != UserGroupInformation.AuthenticationMethod.SIMPLE) {
+      throw new IllegalStateException(
+          "Local S3 SigV4 verifier requires SIMPLE Hadoop authentication, but found "
+              + SecurityUtil.getAuthenticationMethod(conf) + ".");
+    }
+    if (conf.getBoolean(OZONE_S3G_STS_HTTP_ENABLED_KEY, false)) {
+      throw new IllegalStateException(
+          "Local S3 SigV4 verifier cannot be combined with " + OZONE_S3G_STS_HTTP_ENABLED_KEY + "=true.");
+    }
+    if (conf.getBoolean(OZONE_S3G_SECRET_HTTP_ENABLED_KEY, OZONE_S3G_SECRET_HTTP_ENABLED_KEY_DEFAULT)) {
+      throw new IllegalStateException(
+          "Local S3 SigV4 verifier cannot be combined with " + OZONE_S3G_SECRET_HTTP_ENABLED_KEY + "=true.");
+    }
+  }
+
+  private void startEmbeddedInternal(OzoneConfiguration ozoneConfiguration,
+      @Nullable LocalS3AuthVerifier localAuthVerifier) throws Exception {
     OzoneConfigurationHolder.setConfiguration(ozoneConfiguration);
     TracingUtil.installMdcContextStorage();
     TracingUtil.initTracing("S3gateway", OzoneConfigurationHolder.configuration());
@@ -112,7 +161,8 @@ public class Gateway extends GenericCli implements Callable<Void> {
     loginS3GUser(OzoneConfigurationHolder.configuration());
     setHttpBaseDir(OzoneConfigurationHolder.configuration());
     setLifecycleTestMode(OzoneConfigurationHolder.configuration());
-    httpServer = new S3GatewayHttpServer(OzoneConfigurationHolder.configuration(), "s3gateway");
+    httpServer = new S3GatewayHttpServer(
+        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier);
     contentServer = new S3GatewayWebAdminServer(OzoneConfigurationHolder.configuration(), "s3g-web");
     stsServer = new S3STSHttpServer(OzoneConfigurationHolder.configuration(), "s3g-sts");
     metrics = S3GatewayMetrics.create(OzoneConfigurationHolder.configuration());
@@ -122,8 +172,9 @@ public class Gateway extends GenericCli implements Callable<Void> {
   }
 
   public void start() throws IOException {
-    String[] originalArgs = getCmd().getParseResult().originalArgs()
-        .toArray(new String[0]);
+    String[] originalArgs = getCmd().getParseResult() != null
+        ? getCmd().getParseResult().originalArgs().toArray(new String[0])
+        : new String[0];
     HddsServerUtil.startupShutdownMessage(OzoneVersionInfo.OZONE_VERSION_INFO,
         Gateway.class, originalArgs, LOG, OzoneConfigurationHolder.configuration());
 

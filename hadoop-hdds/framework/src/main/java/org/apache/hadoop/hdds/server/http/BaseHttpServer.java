@@ -159,6 +159,7 @@ public abstract class BaseHttpServer implements AutoCloseable {
 
       builder.allowAmbiguousUri(shouldAllowAmbiguousUri());
       builder.allowEncodedDotSegments(shouldAllowEncodedDotSegments());
+      builder.headerCacheCaseSensitive(shouldUseCaseSensitiveHeaderCache());
 
       httpServer = builder.build();
 
@@ -589,6 +590,16 @@ public abstract class BaseHttpServer implements AutoCloseable {
    * default.
    */
   protected boolean shouldAllowEncodedDotSegments() {
+    return false;
+  }
+
+  /**
+   * Override to preserve exact wire header value casing in Jetty's HTTP header
+   * cache. Needed by AWS SigV4 endpoints (S3 Gateway and STS) so cached values
+   * like {@code Content-Type: text/plain; charset=utf-8} do not overwrite
+   * client-signed casing such as {@code charset=UTF-8}.
+   */
+  protected boolean shouldUseCaseSensitiveHeaderCache() {
     return false;
   }
 

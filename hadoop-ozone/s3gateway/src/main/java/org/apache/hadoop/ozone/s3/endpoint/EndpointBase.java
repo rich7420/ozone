@@ -120,6 +120,7 @@ import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
 import org.apache.hadoop.ozone.s3.metrics.S3GatewayMetrics;
 import org.apache.hadoop.ozone.s3.signature.ChunksValidator;
 import org.apache.hadoop.ozone.s3.signature.SignatureInfo;
+import org.apache.hadoop.ozone.s3.signature.VerifiedLocalS3Request;
 import org.apache.hadoop.ozone.s3.util.AuditUtils;
 import org.apache.hadoop.ozone.s3.util.ReadConsistencyContext;
 import org.apache.hadoop.ozone.s3.util.S3ContentSha256Type;
@@ -944,15 +945,29 @@ public abstract class EndpointBase {
     return new S3ChunkInputStreamInfo(multiDigestInputStream, effectiveLength, verifyChunkSignature);
   }
 
+  protected VerifiedLocalS3Request getVerifiedLocalS3Request() {
+    if (context == null) {
+      return null;
+    }
+    Object property = context.getProperty(VerifiedLocalS3Request.REQUEST_PROPERTY);
+    return property instanceof VerifiedLocalS3Request ? (VerifiedLocalS3Request) property : null;
+  }
+
+  protected boolean requiresOmDerivedKey(S3ChunkInputStreamInfo info) {
+    return info.isChunkSignatureVerificationRequired() && getVerifiedLocalS3Request() == null;
+  }
+
   /**
    * Enable chunk-signature verification on a signed multi-chunk payload, using
-   * the signing key OM derived (HDDS-15140). Called after the key is opened
+   * the signing key OM derived (HDDS-15140) or the request-scoped local verifier
+   * key in {@code ozone local} authenticated mode. Called after the key is opened
    * (when the derived key is available) and before the payload is read.
    *
    * <p>In secure mode a supporting OM returns the derived key for a signed upload, so
    * a missing key is treated as a server-side anomaly and the request is
-   * rejected rather than stored unverified. In non-secure mode there is no
-   * secret to verify against, so verification is skipped.
+   * rejected rather than stored unverified; secure mode never falls back to a local
+   * verifier. In non-secure mode without local auth, there is no secret to verify
+   * against, so verification is skipped unless a derived key was supplied.
    */
   protected void attachChunkValidator(S3ChunkInputStreamInfo info, String keyPath, ByteBuffer derivedKey)
       throws OS3Exception {
@@ -966,13 +981,25 @@ public abstract class EndpointBase {
       throw internalError(keyPath,
           "chunk-signature verification requested but the body is not a signed chunked stream");
     }
-    if (derivedKey == null) {
-      if (OzoneSecurityUtil.isSecurityEnabled(getOzoneConfiguration())) {
+    if (OzoneSecurityUtil.isSecurityEnabled(getOzoneConfiguration())) {
+      if (derivedKey == null) {
         throw internalError(keyPath,
             "chunk-signature verification requested but no derived key was returned");
       }
+      attachDerivedKeyValidator(signed, keyPath, derivedKey);
       return;
     }
+    VerifiedLocalS3Request localVerified = getVerifiedLocalS3Request();
+    if (localVerified != null) {
+      signed.attachValidator(localVerified.createChunkValidator(keyPath));
+      return;
+    }
+    if (derivedKey != null) {
+      attachDerivedKeyValidator(signed, keyPath, derivedKey);
+    }
+  }
+
+  private void attachDerivedKeyValidator(SignedChunksInputStream signed, String keyPath, ByteBuffer derivedKey) {
     ByteBuffer key = derivedKey.duplicate();
     byte[] signingKey = new byte[key.remaining()];
     key.get(signingKey);

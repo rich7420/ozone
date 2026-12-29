@@ -82,6 +82,11 @@ public class OzoneLocal extends GenericCli {
   static final String ENV_OM_PORT = "OZONE_LOCAL_OM_PORT";
   static final String ENV_S3G_ENABLED = "OZONE_LOCAL_S3G_ENABLED";
   static final String ENV_S3G_PORT = "OZONE_LOCAL_S3G_PORT";
+  static final String ENV_ACCESS_KEY = "OZONE_LOCAL_ACCESS_KEY";
+  static final String ENV_SECRET_KEY = "OZONE_LOCAL_SECRET_KEY";
+  static final String ENV_SECRET_KEY_FILE = "OZONE_LOCAL_SECRET_KEY_FILE";
+  static final String ENV_REGION = "OZONE_LOCAL_REGION";
+  static final String ENV_S3_AUTH = "OZONE_LOCAL_S3_AUTH";
   static final String ENV_RECON_ENABLED = "OZONE_LOCAL_RECON_ENABLED";
   static final String ENV_RECON_PORT = "OZONE_LOCAL_RECON_PORT";
   static final String ENV_EPHEMERAL = "OZONE_LOCAL_EPHEMERAL";
@@ -109,6 +114,13 @@ public class OzoneLocal extends GenericCli {
       + LocalOzoneClusterConfig.DEFAULT_S3G_ENABLED_VALUE + "}";
   private static final String DEFAULT_S3G_PORT_VALUE = "${env:" + ENV_S3G_PORT
       + ":-" + LocalOzoneClusterConfig.DEFAULT_PORT_VALUE + "}";
+  private static final String DEFAULT_ACCESS_KEY_VALUE = "${env:" + ENV_ACCESS_KEY
+      + ":-" + LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY + "}";
+  private static final String DEFAULT_REGION_VALUE = "${env:" + ENV_REGION
+      + ":-" + LocalOzoneClusterConfig.LOCAL_S3_REGION + "}";
+  private static final String DEFAULT_S3_AUTH_VALUE = "${env:" + ENV_S3_AUTH
+      + ":-" + LocalOzoneClusterConfig.DEFAULT_S3_AUTH_ENABLED_VALUE + "}";
+  private static final int MAX_SECRET_KEY_FILE_BYTES = 4096;
   private static final String DEFAULT_RECON_ENABLED_VALUE = "${env:"
       + ENV_RECON_ENABLED + ":-"
       + LocalOzoneClusterConfig.DEFAULT_RECON_ENABLED_VALUE + "}";
@@ -234,6 +246,32 @@ public class OzoneLocal extends GenericCli {
         description = "Enable S3 Gateway")
     private boolean s3gEnabled;
 
+    @Option(names = "--access-key",
+        defaultValue = DEFAULT_ACCESS_KEY_VALUE,
+        description = "S3 access key enforced by the local S3 Gateway")
+    private String accessKey;
+
+    @Option(names = "--secret-key",
+        description = "S3 secret key enforced by the local S3 Gateway (prefer " + ENV_SECRET_KEY
+            + " or --secret-key-file to keep secrets out of process lists)")
+    private String secretKey;
+
+    @Option(names = "--secret-key-file",
+        description = "Read the local S3 secret key from a UTF-8 file (defaults to " + ENV_SECRET_KEY_FILE + ")")
+    private String secretKeyFile;
+
+    @Option(names = "--region",
+        defaultValue = DEFAULT_REGION_VALUE,
+        description = "S3 signing region enforced by the local S3 Gateway")
+    private String region;
+
+    @Option(names = "--s3-auth",
+        negatable = true,
+        defaultValue = DEFAULT_S3_AUTH_VALUE,
+        fallbackValue = "true",
+        description = "Enforce AWS SigV4 credentials on the local S3 Gateway")
+    private boolean s3AuthEnabled;
+
     @Option(names = "--recon-port",
         defaultValue = DEFAULT_RECON_PORT_VALUE,
         description = "Recon HTTP port (0 means auto-allocate)")
@@ -307,12 +345,17 @@ public class OzoneLocal extends GenericCli {
           out().println("S3 health: " + s3HealthEndpoint);
         }
         out().println("Suggested local AWS settings:");
-        out().println("AWS_ACCESS_KEY_ID=" + LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY);
-        out().println("AWS_SECRET_ACCESS_KEY=" + LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY);
-        out().println("AWS_REGION=" + LocalOzoneClusterConfig.LOCAL_S3_REGION);
+        out().println("AWS_ACCESS_KEY_ID=" + config.getS3AccessKey());
+        out().println("AWS_SECRET_ACCESS_KEY="
+            + (config.isS3SecretKeyExplicit() ? "<configured>" : config.getS3SecretKey()));
+        out().println("AWS_REGION=" + config.getS3Region());
         out().println("AWS_ENDPOINT_URL_S3=" + runtime.getS3Endpoint());
         out().println("Use path-style addressing (AWS CLI: aws configure set default.s3.addressing_style path).");
-        out().println("With security off (the default), the S3 Gateway accepts any credentials.");
+        if (config.isS3AuthEnabled()) {
+          out().println("Local S3 SigV4 authentication is enabled (pass --no-s3-auth to disable).");
+        } else {
+          out().println("Local S3 authentication is disabled (--no-s3-auth); the S3 Gateway accepts any credentials.");
+        }
       }
       if (config.isReconEnabled()) {
         out().println("Recon endpoint: " + runtime.getReconEndpoint());
@@ -375,6 +418,12 @@ public class OzoneLocal extends GenericCli {
         throw new IllegalArgumentException("Option --bucket requires S3 Gateway to be enabled.");
       }
       Path resolvedEndpointFile = resolveEndpointFile();
+      boolean explicitAccessKey = isOptionMatched("--access-key") || isEnvSet(ENV_ACCESS_KEY);
+      ResolvedSecret resolvedSecret = resolveSecretKey();
+      if (!s3AuthEnabled && resolvedSecret.explicit) {
+        throw new IllegalArgumentException(
+            "Options --secret-key / --secret-key-file cannot be combined with --no-s3-auth.");
+      }
 
       return LocalOzoneClusterConfig.builder(resolveDataDir())
           .setFormatMode(formatMode)
@@ -385,6 +434,10 @@ public class OzoneLocal extends GenericCli {
           .setOmPort(omPort)
           .setS3gPort(s3gPort)
           .setS3gEnabled(s3gEnabled)
+          .setS3AuthEnabled(s3AuthEnabled)
+          .setS3AccessKey(accessKey, explicitAccessKey)
+          .setS3SecretKey(resolvedSecret.value, resolvedSecret.explicit)
+          .setS3Region(region)
           .setReconPort(reconPort)
           .setReconEnabled(reconEnabled)
           .setEphemeral(ephemeral)
@@ -392,6 +445,86 @@ public class OzoneLocal extends GenericCli {
           .setBuckets(resolvedBuckets)
           .setEndpointFile(resolvedEndpointFile)
           .build();
+    }
+
+    private ResolvedSecret resolveSecretKey() {
+      boolean cliSecret = isOptionMatched("--secret-key");
+      boolean cliSecretFile = isOptionMatched("--secret-key-file");
+      if (cliSecret && cliSecretFile) {
+        throw new IllegalArgumentException("Specify only one of --secret-key or --secret-key-file.");
+      }
+      if (cliSecret) {
+        return new ResolvedSecret(LocalOzoneClusterConfig.validateS3SecretKey(secretKey), true);
+      }
+      if (cliSecretFile) {
+        return new ResolvedSecret(readSecretKeyFile(secretKeyFile, "--secret-key-file"), true);
+      }
+      String envSecret = envValue(ENV_SECRET_KEY);
+      String envSecretFile = envValue(ENV_SECRET_KEY_FILE);
+      boolean hasEnvSecret = envSecret != null && !envSecret.isEmpty();
+      boolean hasEnvSecretFile = envSecretFile != null && !envSecretFile.isEmpty();
+      if (hasEnvSecret && hasEnvSecretFile) {
+        throw new IllegalArgumentException(
+            "Specify only one of " + ENV_SECRET_KEY + " or " + ENV_SECRET_KEY_FILE + ".");
+      }
+      if (hasEnvSecret) {
+        return new ResolvedSecret(LocalOzoneClusterConfig.validateS3SecretKey(envSecret), true);
+      }
+      if (hasEnvSecretFile) {
+        return new ResolvedSecret(readSecretKeyFile(envSecretFile, ENV_SECRET_KEY_FILE), true);
+      }
+      return new ResolvedSecret(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
+    }
+
+    private static String readSecretKeyFile(String rawPath, String source) {
+      if (rawPath == null || rawPath.isEmpty()) {
+        throw new IllegalArgumentException("Path for " + source + " must not be empty.");
+      }
+      if (rawPath.indexOf('\n') >= 0 || rawPath.indexOf('\r') >= 0 || rawPath.indexOf('\0') >= 0) {
+        throw new IllegalArgumentException("Path for " + source + " must not contain control characters.");
+      }
+      Path path;
+      try {
+        path = Paths.get(rawPath);
+      } catch (InvalidPathException ex) {
+        throw new IllegalArgumentException("Invalid path for " + source + ": " + rawPath, ex);
+      }
+      if (!Files.exists(path) || Files.isDirectory(path)) {
+        throw new IllegalArgumentException("Secret key file for " + source + " does not exist or is a directory: "
+            + path);
+      }
+      try {
+        long size = Files.size(path);
+        if (size > MAX_SECRET_KEY_FILE_BYTES) {
+          throw new IllegalArgumentException("Secret key file for " + source + " exceeds "
+              + MAX_SECRET_KEY_FILE_BYTES + " bytes.");
+        }
+        String content = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+        if (content.endsWith("\r\n")) {
+          content = content.substring(0, content.length() - 2);
+        } else if (content.endsWith("\n")) {
+          content = content.substring(0, content.length() - 1);
+        }
+        return LocalOzoneClusterConfig.validateS3SecretKey(content);
+      } catch (IOException ex) {
+        throw new IllegalArgumentException("Failed to read secret key file for " + source + ": " + ex.getMessage(),
+            ex);
+      }
+    }
+
+    private boolean isEnvSet(String name) {
+      String value = envValue(name);
+      return value != null && !value.isEmpty();
+    }
+
+    private static final class ResolvedSecret {
+      private final String value;
+      private final boolean explicit;
+
+      private ResolvedSecret(String value, boolean explicit) {
+        this.value = value;
+        this.explicit = explicit;
+      }
     }
 
     private List<String> resolveBuckets() {
@@ -661,9 +794,9 @@ public class OzoneLocal extends GenericCli {
         if (s3HealthEndpoint != null && !s3HealthEndpoint.isEmpty()) {
           appendEnv(builder, "S3_HEALTH_ENDPOINT", s3HealthEndpoint);
         }
-        appendEnv(builder, "AWS_ACCESS_KEY_ID", LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY);
-        appendEnv(builder, "AWS_SECRET_ACCESS_KEY", LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY);
-        appendEnv(builder, "AWS_REGION", LocalOzoneClusterConfig.LOCAL_S3_REGION);
+        appendEnv(builder, "AWS_ACCESS_KEY_ID", config.getS3AccessKey());
+        appendEnv(builder, "AWS_SECRET_ACCESS_KEY", config.getS3SecretKey());
+        appendEnv(builder, "AWS_REGION", config.getS3Region());
       }
       if (config.isReconEnabled()) {
         appendEnv(builder, "RECON_ENDPOINT", runtime.getReconEndpoint());

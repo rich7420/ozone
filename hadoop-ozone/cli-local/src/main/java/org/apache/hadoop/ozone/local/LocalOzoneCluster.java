@@ -204,7 +204,7 @@ import org.apache.hadoop.ozone.om.protocolPB.OmTransportFactory;
 import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
-import org.apache.hadoop.ozone.s3.OzoneConfigurationHolder;
+import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.ratis.util.TimeDuration;
 import org.apache.ratis.util.function.CheckedSupplier;
 import org.slf4j.Logger;
@@ -354,9 +354,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   public LocalOzoneCluster(LocalOzoneClusterConfig config,
       OzoneConfiguration seedConfiguration) {
     this(config, seedConfiguration, new LocalS3BucketProvisioner(
-        LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY,
-        LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY,
-        LocalOzoneClusterConfig.LOCAL_S3_REGION));
+        config.getS3AccessKey(),
+        config.getS3SecretKey(),
+        config.getS3Region()));
   }
 
   LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
@@ -427,6 +427,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     validateStorageLayout();
     OzoneConfiguration conf = new OzoneConfiguration(seedConfiguration);
     configureLocalDefaults(conf);
+    validateLocalS3AuthConfig(conf);
     validateFirstElectionTimeouts(conf);
     validateStorageSizingConfig(conf);
 
@@ -1206,18 +1207,61 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void startS3Gateway(OzoneConfiguration conf, Duration timeout, Duration totalTimeout) throws Exception {
-    // Gateway reads the static holder; setConfiguration() keeps the first value.
-    OzoneConfigurationHolder.resetConfiguration();
-    OzoneConfigurationHolder.setConfiguration(new OzoneConfiguration(conf));
+    LocalS3AuthVerifier localVerifier = createLocalS3AuthVerifier();
     Gateway gateway = new Gateway();
-    // startEmbedded(), not call(): OzoneLocal owns the shutdown hook so S3 Gateway is not stopped twice.
-    // parseArgs() sets the parse result Gateway#start reads.
+    // startEmbeddedForLocal(), not call(): OzoneLocal owns the shutdown hook and passes any
+    // in-memory local SigV4 verifier without touching OzoneConfiguration.
     gateway.getCmd().parseArgs();
     executeWithinStartupTimeout("S3 Gateway", () -> {
-      gateway.startEmbedded();
+      gateway.startEmbeddedForLocal(conf, localVerifier);
       return null;
     }, gateway::stop, timeout, totalTimeout);
     s3Gateway = gateway;
+  }
+
+  private LocalS3AuthVerifier createLocalS3AuthVerifier() {
+    if (!config.isS3gEnabled() || !config.isS3AuthEnabled()) {
+      return null;
+    }
+    return new LocalS3AuthVerifier(config.getS3AccessKey(), config.getS3SecretKey(), config.getS3Region());
+  }
+
+  private void validateLocalS3AuthConfig(OzoneConfiguration conf) throws IOException {
+    if (!config.isS3gEnabled()) {
+      return;
+    }
+    LocalS3AuthVerifier verifier = createLocalS3AuthVerifier();
+    if (verifier != null) {
+      try {
+        Gateway.validateLocalAuthConfiguration(conf, verifier);
+      } catch (IllegalStateException ex) {
+        throw new IOException(ex.getMessage() + " Pass --no-s3-auth or disable security.", ex);
+      }
+      if (config.isUsingDefaultS3Credentials() && !isLoopbackHost(config.getBindHost())) {
+        LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with default local credentials. "
+            + "Set --access-key and --secret-key-file (or {}) for non-loopback bindings.",
+            config.getBindHost(), OzoneLocal.ENV_SECRET_KEY);
+      }
+    } else if (config.hasExplicitS3Credentials() && OzoneSecurityUtil.isSecurityEnabled(conf)) {
+      throw new IOException(
+          "Explicit local S3 credentials cannot be combined with ozone.security.enabled=true.");
+    }
+  }
+
+  private static boolean isLoopbackHost(String host) {
+    if (host == null || host.isEmpty()) {
+      return false;
+    }
+    String normalized = host.startsWith("[") && host.endsWith("]")
+        ? host.substring(1, host.length() - 1) : host;
+    if (LocalOzoneClusterConfig.WILDCARD_HOST.equals(normalized) || "::".equals(normalized)) {
+      return false;
+    }
+    try {
+      return InetAddress.getByName(normalized).isLoopbackAddress();
+    } catch (IOException ex) {
+      return false;
+    }
   }
 
   /**

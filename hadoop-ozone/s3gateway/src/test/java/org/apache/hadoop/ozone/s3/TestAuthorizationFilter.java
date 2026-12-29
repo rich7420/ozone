@@ -19,23 +19,34 @@ package org.apache.hadoop.ozone.s3;
 
 import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_FORBIDDEN;
+import static java.net.HttpURLConnection.HTTP_INTERNAL_ERROR;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.ACCESS_DENIED;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.MALFORMED_CREDENTIAL_DATE;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.PAYLOAD_TOO_LARGE;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.REQUEST_TIME_TOO_SKEWED;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.S3_AUTHINFO_CREATION_ERROR;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.SIGNATURE_DOES_NOT_MATCH;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.X_AMZ_CONTENT_SHA256_MISMATCH;
 import static org.apache.hadoop.ozone.s3.signature.AWSSignatureProcessor.DATE_FORMATTER;
 import static org.apache.hadoop.ozone.s3.signature.SignatureParser.AUTHORIZATION_HEADER;
 import static org.apache.hadoop.ozone.s3.signature.SignatureProcessor.CONTENT_MD5;
 import static org.apache.hadoop.ozone.s3.signature.SignatureProcessor.CONTENT_TYPE;
 import static org.apache.hadoop.ozone.s3.signature.SignatureProcessor.HOST_HEADER;
+import static org.apache.hadoop.ozone.s3.signature.SignatureTestUtils.hmac;
+import static org.apache.hadoop.ozone.s3.signature.SignatureTestUtils.sha256Hex;
+import static org.apache.hadoop.ozone.s3.signature.SignatureTestUtils.signingKey;
 import static org.apache.hadoop.ozone.s3.signature.StringToSignProducer.X_AMAZ_DATE;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.X_AMZ_CONTENT_SHA256;
 import static org.apache.hadoop.ozone.s3sts.S3STSConfigKeys.OZONE_S3G_STS_PAYLOAD_HASH_MAX_VALUE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
@@ -54,9 +65,14 @@ import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.MultivaluedMap;
 import javax.ws.rs.core.UriInfo;
 import org.apache.commons.codec.binary.Hex;
+import org.apache.hadoop.hdds.conf.OzoneConfiguration;
+import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.s3.signature.AWSSignatureProcessor;
+import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.hadoop.ozone.s3.signature.SignatureInfo;
 import org.apache.hadoop.ozone.s3.signature.StringToSignProducer;
+import org.apache.hadoop.ozone.s3.signature.VerifiedLocalS3Request;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -337,6 +353,85 @@ public class TestAuthorizationFilter {
         .thenReturn(pathParamsMap);
 
     return context;
+  }
+
+  @Test
+  void testLocalAuthVerifierEnforcesSigV4AndBoundedXmlBodyHashAndFailsClosedInSecureMode() throws Exception {
+    byte[] xmlBody = "<Delete><Object><Key>a</Key></Object></Delete>".getBytes(StandardCharsets.UTF_8);
+    String bodySha256 = sha256Hex(xmlBody, 0, xmlBody.length);
+    String scope = CURDATE + "/us-east-1/s3/aws4_request";
+    String canonicalRequest = "POST\n/bucket1\ndelete=\n"
+        + "host:localhost:9878\nx-amz-content-sha256:" + bodySha256 + "\nx-amz-date:" + DATETIME + "\n\n"
+        + "host;x-amz-content-sha256;x-amz-date\n"
+        + bodySha256;
+    String stringToSign = "AWS4-HMAC-SHA256\n" + DATETIME + "\n" + scope + "\n"
+        + StringToSignProducer.hash(canonicalRequest);
+    String validSig = Hex.encodeHexString(hmac(signingKey("s3cret!", CURDATE, "us-east-1", "s3"), stringToSign));
+    String authHeader = "AWS4-HMAC-SHA256 Credential=localadmin/" + scope
+        + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + validSig;
+
+    LocalS3AuthVerifier verifier = new LocalS3AuthVerifier("localadmin", "s3cret!", "us-east-1");
+    ContainerRequestContext validContext = setupContext("POST", authHeader, "", "localhost:9878",
+        bodySha256, DATETIME, "application/xml", "/bucket1?delete");
+    when(validContext.getHeaderString(X_AMZ_CONTENT_SHA256)).thenReturn(bodySha256);
+    when(validContext.getEntityStream()).thenReturn(new ByteArrayInputStream(xmlBody));
+
+    AuthorizationFilter filter = new AuthorizationFilter();
+    AWSSignatureProcessor processor = new AWSSignatureProcessor();
+    processor.setContext(validContext);
+    filter.setSignatureParser(processor);
+    filter.setSignatureInfo(new SignatureInfo());
+    filter.setLocalAuthVerifier(verifier);
+    filter.filter(validContext);
+    verify(validContext).setProperty(eq(VerifiedLocalS3Request.REQUEST_PROPERTY), any(VerifiedLocalS3Request.class));
+
+    // Tampered XML body must fail with 400 XAmzContentSHA256Mismatch before endpoint dispatch.
+    ContainerRequestContext tamperedBody = setupContext("POST", authHeader, "", "localhost:9878",
+        bodySha256, DATETIME, "application/xml", "/bucket1?delete");
+    when(tamperedBody.getHeaderString(X_AMZ_CONTENT_SHA256)).thenReturn(bodySha256);
+    when(tamperedBody.getEntityStream()).thenReturn(
+        new ByteArrayInputStream("<Delete><Object><Key>b</Key></Object></Delete>".getBytes(StandardCharsets.UTF_8)));
+    AWSSignatureProcessor tamperedProcessor = new AWSSignatureProcessor();
+    tamperedProcessor.setContext(tamperedBody);
+    filter.setSignatureParser(tamperedProcessor);
+    filter.setSignatureInfo(new SignatureInfo());
+    WebApplicationException bodyEx = assertThrows(WebApplicationException.class, () -> filter.filter(tamperedBody));
+    assertEquals(HTTP_BAD_REQUEST, bodyEx.getResponse().getStatus());
+    assertEquals(X_AMZ_CONTENT_SHA256_MISMATCH.getErrorMessage(), bodyEx.getMessage());
+
+    // Wrong secret fails with 403 SignatureDoesNotMatch.
+    filter.setLocalAuthVerifier(new LocalS3AuthVerifier("localadmin", "other-secret", "us-east-1"));
+    filter.setSignatureParser(processor);
+    filter.setSignatureInfo(new SignatureInfo());
+    WebApplicationException sigEx = assertThrows(WebApplicationException.class, () -> filter.filter(validContext));
+    assertEquals(HTTP_FORBIDDEN, sigEx.getResponse().getStatus());
+    assertEquals(SIGNATURE_DOES_NOT_MATCH.getErrorMessage(), sigEx.getMessage());
+
+    // Missing auth in local mode fails with 403 AccessDenied.
+    ContainerRequestContext unauthContext = setupContext("GET", null, null, "localhost:9878",
+        null, null, null, "/bucket1");
+    AWSSignatureProcessor unauthProcessor = new AWSSignatureProcessor();
+    unauthProcessor.setContext(unauthContext);
+    filter.setLocalAuthVerifier(verifier);
+    filter.setSignatureParser(unauthProcessor);
+    filter.setSignatureInfo(new SignatureInfo());
+    WebApplicationException unauthEx = assertThrows(WebApplicationException.class, () -> filter.filter(unauthContext));
+    assertEquals(HTTP_FORBIDDEN, unauthEx.getResponse().getStatus());
+    assertEquals(ACCESS_DENIED.getErrorMessage(), unauthEx.getMessage());
+
+    // Fail-closed guard: local verifier must never execute when ozone.security.enabled=true.
+    OzoneConfiguration secureConf = new OzoneConfiguration();
+    secureConf.setBoolean(OzoneConfigKeys.OZONE_SECURITY_ENABLED_KEY, true);
+    OzoneConfigurationHolder.resetConfiguration();
+    OzoneConfigurationHolder.setConfiguration(secureConf);
+    try {
+      filter.setSignatureParser(processor);
+      filter.setSignatureInfo(new SignatureInfo());
+      WebApplicationException secEx = assertThrows(WebApplicationException.class, () -> filter.filter(validContext));
+      assertEquals(HTTP_INTERNAL_ERROR, secEx.getResponse().getStatus());
+    } finally {
+      OzoneConfigurationHolder.resetConfiguration();
+    }
   }
 
 }

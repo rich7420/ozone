@@ -129,8 +129,31 @@ class TestOzoneLocal {
     assertTrue(text.contains("AWS_REGION=" + LocalOzoneClusterConfig.LOCAL_S3_REGION), text);
     assertTrue(text.contains("AWS_ENDPOINT_URL_S3=http://localhost:9878"), text);
     assertTrue(text.contains("aws configure set default.s3.addressing_style path"), text);
-    assertTrue(text.contains("accepts any credentials"), text);
+    assertTrue(text.contains("Local S3 SigV4 authentication is enabled"), text);
     assertTrue(text.contains("Press Ctrl+C to stop."), text);
+  }
+
+  @Test
+  void runCommandRedactsCustomSecretFromConsoleSummaryAndSupportsNoS3Auth(@TempDir Path tempDir) throws Exception {
+    String canarySecret = "custom-canary-secret-xyz987";
+    Path secretFile = tempDir.resolve("secret.txt");
+    Files.writeString(secretFile, canarySecret + "\n", UTF_8);
+    StubRuntime runtime = new StubRuntime("localhost", 9860, 9862, "http://localhost:9878");
+    TestableRunCommand customCmd = new TestableRunCommand(runtime);
+    CommandResult customResult = execute(new CommandLine(customCmd),
+        "--access-key", "alice",
+        "--secret-key-file", secretFile.toString(),
+        "--region", "eu-central-1");
+    assertEquals(0, customResult.exitCode);
+    assertTrue(customResult.out.contains("AWS_ACCESS_KEY_ID=alice"), customResult.out);
+    assertTrue(customResult.out.contains("AWS_SECRET_ACCESS_KEY=<configured>"), customResult.out);
+    assertTrue(customResult.out.contains("AWS_REGION=eu-central-1"), customResult.out);
+    assertFalse(customResult.out.contains(canarySecret), "Custom secret must never appear on stdout");
+
+    TestableRunCommand noAuthCmd = new TestableRunCommand(runtime);
+    CommandResult noAuthResult = execute(new CommandLine(noAuthCmd), "--no-s3-auth");
+    assertEquals(0, noAuthResult.exitCode);
+    assertTrue(noAuthResult.out.contains("Local S3 authentication is disabled"), noAuthResult.out);
   }
 
   @Test
@@ -321,6 +344,12 @@ class TestOzoneLocal {
         LocalOzoneClusterConfig.DEFAULT_S3G_ENABLED_VALUE);
     assertEnvDefault("s3gPort", OzoneLocal.ENV_S3G_PORT,
         LocalOzoneClusterConfig.DEFAULT_PORT_VALUE);
+    assertEnvDefault("accessKey", OzoneLocal.ENV_ACCESS_KEY,
+        LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY);
+    assertEnvDefault("region", OzoneLocal.ENV_REGION,
+        LocalOzoneClusterConfig.LOCAL_S3_REGION);
+    assertEnvDefault("s3AuthEnabled", OzoneLocal.ENV_S3_AUTH,
+        LocalOzoneClusterConfig.DEFAULT_S3_AUTH_ENABLED_VALUE);
     assertEnvDefault("reconEnabled", OzoneLocal.ENV_RECON_ENABLED,
         LocalOzoneClusterConfig.DEFAULT_RECON_ENABLED_VALUE);
     assertEnvDefault("reconPort", OzoneLocal.ENV_RECON_PORT,
@@ -381,6 +410,52 @@ class TestOzoneLocal {
     new CommandLine(noS3g).parseArgs("--no-s3g", "--bucket", "app-data");
     IllegalArgumentException s3Error = assertThrows(IllegalArgumentException.class, noS3g::resolveConfig);
     assertTrue(s3Error.getMessage().contains("S3 Gateway"), s3Error.getMessage());
+  }
+
+  @Test
+  void resolveConfigHandlesS3AuthCredentialsAndValidation(@TempDir Path tempDir) throws Exception {
+    LocalOzoneClusterConfig defaults = resolve();
+    assertTrue(defaults.isS3AuthEnabled());
+    assertEquals(LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY, defaults.getS3AccessKey());
+    assertEquals(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, defaults.getS3SecretKey());
+    assertEquals(LocalOzoneClusterConfig.LOCAL_S3_REGION, defaults.getS3Region());
+    assertFalse(defaults.isS3SecretKeyExplicit());
+
+    Path secretFile = tempDir.resolve("s3.secret");
+    Files.writeString(secretFile, "  keep-spaces-secret  \r\n", UTF_8);
+    LocalOzoneClusterConfig fromFile = resolve(
+        "--access-key", "ci_user-1.0",
+        "--secret-key-file", secretFile.toString(),
+        "--region", "ap-northeast-1");
+    assertEquals("ci_user-1.0", fromFile.getS3AccessKey());
+    assertEquals("  keep-spaces-secret  ", fromFile.getS3SecretKey());
+    assertEquals("ap-northeast-1", fromFile.getS3Region());
+    assertTrue(fromFile.isS3SecretKeyExplicit());
+
+    assertConfigError("--access-key", "bad/key", "access key");
+    assertConfigError("--region", "US_EAST_1", "region");
+    assertConfigError("--secret-key", "bad\nsecret", "control characters");
+
+    OzoneLocal.RunCommand bothSecrets = new OzoneLocal.RunCommand();
+    new CommandLine(bothSecrets).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--secret-key", "a", "--secret-key-file", secretFile.toString());
+    assertThrows(IllegalArgumentException.class, bothSecrets::resolveConfig);
+
+    OzoneLocal.RunCommand secretWithNoAuth = new OzoneLocal.RunCommand();
+    new CommandLine(secretWithNoAuth).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--no-s3-auth", "--secret-key", "a");
+    assertThrows(IllegalArgumentException.class, secretWithNoAuth::resolveConfig);
+
+    OzoneLocal.RunCommand envSecretCmd = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_SECRET_KEY.equals(name) ? "env-secret-value" : null;
+      }
+    };
+    new CommandLine(envSecretCmd).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    LocalOzoneClusterConfig envConfig = envSecretCmd.resolveConfig();
+    assertEquals("env-secret-value", envConfig.getS3SecretKey());
+    assertTrue(envConfig.isS3SecretKeyExplicit());
   }
 
   @Test
@@ -814,6 +889,12 @@ class TestOzoneLocal {
         return LocalOzoneClusterConfig.DEFAULT_PORT_VALUE;
       } else if ("--s3g".equals(option)) {
         return LocalOzoneClusterConfig.DEFAULT_S3G_ENABLED_VALUE;
+      } else if ("--access-key".equals(option)) {
+        return LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY;
+      } else if ("--region".equals(option)) {
+        return LocalOzoneClusterConfig.LOCAL_S3_REGION;
+      } else if ("--s3-auth".equals(option)) {
+        return LocalOzoneClusterConfig.DEFAULT_S3_AUTH_ENABLED_VALUE;
       } else if ("--recon".equals(option)) {
         return LocalOzoneClusterConfig.DEFAULT_RECON_ENABLED_VALUE;
       } else if ("--ephemeral".equals(option)) {

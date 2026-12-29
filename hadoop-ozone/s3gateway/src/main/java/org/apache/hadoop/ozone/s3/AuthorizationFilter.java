@@ -19,23 +19,44 @@ package org.apache.hadoop.ozone.s3;
 
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.ACCESS_DENIED;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INTERNAL_ERROR;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_ARGUMENT;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.S3_AUTHINFO_CREATION_ERROR;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.X_AMZ_CONTENT_SHA256_MISMATCH;
+import static org.apache.hadoop.ozone.s3.util.S3Consts.X_AMZ_CONTENT_SHA256;
 import static org.apache.hadoop.ozone.s3.util.S3Utils.wrapOS3Exception;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
+import java.net.URI;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.regex.Pattern;
 import javax.annotation.Priority;
 import javax.inject.Inject;
+import javax.servlet.ServletContext;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.container.ContainerRequestFilter;
 import javax.ws.rs.container.PreMatching;
+import javax.ws.rs.core.Context;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.UriInfo;
 import javax.ws.rs.ext.Provider;
+import org.apache.commons.codec.binary.Hex;
+import org.apache.hadoop.hdds.conf.OzoneConfiguration;
+import org.apache.hadoop.ozone.OzoneSecurityUtil;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
+import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.hadoop.ozone.s3.signature.SignatureInfo;
 import org.apache.hadoop.ozone.s3.signature.SignatureInfo.Version;
 import org.apache.hadoop.ozone.s3.signature.SignatureProcessor;
 import org.apache.hadoop.ozone.s3.signature.StringToSignProducer;
+import org.apache.hadoop.ozone.s3.signature.VerifiedLocalS3Request;
+import org.apache.hadoop.ozone.s3.util.S3ContentSha256Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,6 +72,10 @@ import org.slf4j.LoggerFactory;
 public class AuthorizationFilter implements ContainerRequestFilter {
   public static final int PRIORITY = 50;
 
+  private static final int MAX_BUFFERED_PUT_HASH_BYTES = 256 * 1024;
+  private static final int MAX_BUFFERED_POST_HASH_BYTES = 2 * 1024 * 1024;
+  private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("[0-9a-fA-F]{64}");
+
   private static final Logger LOG = LoggerFactory.getLogger(
       AuthorizationFilter.class);
 
@@ -60,11 +85,37 @@ public class AuthorizationFilter implements ContainerRequestFilter {
   @Inject
   private SignatureInfo signatureInfo;
 
+  @Context
+  private ServletContext servletContext;
+
+  private LocalS3AuthVerifier localAuthVerifierOverride;
+
   @Override
   public void filter(ContainerRequestContext context) throws
       IOException {
     try {
+      LocalS3AuthVerifier localVerifier = resolveLocalAuthVerifier();
+      if (localVerifier != null) {
+        OzoneConfiguration conf = OzoneConfigurationHolder.configuration();
+        if (conf != null && OzoneSecurityUtil.isSecurityEnabled(conf)) {
+          throw S3ErrorTable.newError(INTERNAL_ERROR)
+              .withMessage("Local S3 verifier must not be active when Ozone security is enabled.");
+        }
+      }
+
       signatureInfo.initialize(signatureProcessor.parseSignature());
+      String resource = extractResourcePath(context);
+      if (localVerifier != null) {
+        localVerifier.verifyPreCanonicalization(
+            signatureInfo, context.getHeaderString(X_AMZ_CONTENT_SHA256), resource);
+        signatureInfo.setStrToSign(
+            StringToSignProducer.createSignatureBase(signatureInfo, context));
+        VerifiedLocalS3Request verified = localVerifier.verifySignature(signatureInfo, resource);
+        verifyBoundedPayloadHashIfRequired(context, signatureInfo, resource);
+        context.setProperty(VerifiedLocalS3Request.REQUEST_PROPERTY, verified);
+        return;
+      }
+
       if (signatureInfo.getVersion() == Version.V4) {
         signatureInfo.setStrToSign(
             StringToSignProducer.createSignatureBase(signatureInfo, context));
@@ -91,6 +142,115 @@ public class AuthorizationFilter implements ContainerRequestFilter {
     }
   }
 
+  /**
+   * Verifies single-chunk hex {@code x-amz-content-sha256} on bounded control/XML and small
+   * request bodies before endpoint dispatch; large streaming uploads continue to be verified
+   * by {@code S3ObjectWriteGuard}.
+   */
+  private static void verifyBoundedPayloadHashIfRequired(ContainerRequestContext context,
+      SignatureInfo info, String resource) throws IOException, NoSuchAlgorithmException, OS3Exception {
+    if (!info.isSignPayload()) {
+      return;
+    }
+    String payloadHash = info.getPayloadHash();
+    S3ContentSha256Type payloadType = S3ContentSha256Type.fromHeaderValue(payloadHash);
+    if (payloadType != S3ContentSha256Type.OTHER) {
+      return;
+    }
+    if (payloadHash == null || !SHA256_HEX_PATTERN.matcher(payloadHash).matches()) {
+      throw S3ErrorTable.newError(INVALID_ARGUMENT, resource)
+          .withMessage("The " + X_AMZ_CONTENT_SHA256 + " header must contain 64 hexadecimal characters");
+    }
+
+    String method = context.getMethod();
+    boolean isPost = "POST".equalsIgnoreCase(method);
+    boolean isPut = "PUT".equalsIgnoreCase(method);
+    int maxBufferBytes = isPost ? MAX_BUFFERED_POST_HASH_BYTES : MAX_BUFFERED_PUT_HASH_BYTES;
+
+    Long declaredContentLength = parseNonNegativeContentLength(context.getHeaderString(HttpHeaders.CONTENT_LENGTH));
+    if (isPut && declaredContentLength != null && declaredContentLength > maxBufferBytes) {
+      return;
+    }
+
+    InputStream entityStream = context.getEntityStream();
+    if (entityStream == null) {
+      verifyDigestMatch(new byte[0], payloadHash, resource);
+      return;
+    }
+
+    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    byte[] chunk = new byte[8192];
+    int totalRead = 0;
+    boolean exceededBuffer = false;
+    while (true) {
+      int limit = Math.min(chunk.length, (maxBufferBytes + 1) - totalRead);
+      int n = entityStream.read(chunk, 0, limit);
+      if (n == -1) {
+        break;
+      }
+      buffer.write(chunk, 0, n);
+      totalRead += n;
+      if (totalRead > maxBufferBytes) {
+        exceededBuffer = true;
+        break;
+      }
+    }
+
+    byte[] bufferedBytes = buffer.toByteArray();
+    if (exceededBuffer) {
+      context.setEntityStream(new SequenceInputStream(new ByteArrayInputStream(bufferedBytes), entityStream));
+      return;
+    }
+
+    context.setEntityStream(new ByteArrayInputStream(bufferedBytes));
+    // Preserve endpoint Content-Length validation when a PUT body was truncated.
+    if (isPut && declaredContentLength != null && bufferedBytes.length != declaredContentLength) {
+      return;
+    }
+    verifyDigestMatch(bufferedBytes, payloadHash, resource);
+  }
+
+  private static void verifyDigestMatch(byte[] body, String expectedHex, String resource)
+      throws NoSuchAlgorithmException, OS3Exception {
+    MessageDigest md = MessageDigest.getInstance("SHA-256");
+    String actualHex = Hex.encodeHexString(md.digest(body));
+    if (!expectedHex.equalsIgnoreCase(actualHex)) {
+      throw S3ErrorTable.newError(X_AMZ_CONTENT_SHA256_MISMATCH, resource);
+    }
+  }
+
+  private static Long parseNonNegativeContentLength(String header) {
+    if (header == null || header.isEmpty()) {
+      return null;
+    }
+    try {
+      long value = Long.parseLong(header.trim());
+      return value >= 0 ? value : null;
+    } catch (NumberFormatException ignored) {
+      return null;
+    }
+  }
+
+  private static String extractResourcePath(ContainerRequestContext context) {
+    UriInfo uriInfo = context.getUriInfo();
+    if (uriInfo == null) {
+      return null;
+    }
+    URI requestUri = uriInfo.getRequestUri();
+    return requestUri != null ? requestUri.getRawPath() : null;
+  }
+
+  private LocalS3AuthVerifier resolveLocalAuthVerifier() {
+    if (localAuthVerifierOverride != null) {
+      return localAuthVerifierOverride;
+    }
+    if (servletContext == null) {
+      return null;
+    }
+    Object attr = servletContext.getAttribute(S3GatewayHttpServer.LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE);
+    return attr instanceof LocalS3AuthVerifier ? (LocalS3AuthVerifier) attr : null;
+  }
+
   @VisibleForTesting
   public void setSignatureParser(SignatureProcessor awsSignatureProcessor) {
     this.signatureProcessor = awsSignatureProcessor;
@@ -102,8 +262,12 @@ public class AuthorizationFilter implements ContainerRequestFilter {
   }
 
   @VisibleForTesting
+  public void setLocalAuthVerifier(LocalS3AuthVerifier localAuthVerifier) {
+    this.localAuthVerifierOverride = localAuthVerifier;
+  }
+
+  @VisibleForTesting
   public SignatureInfo getSignatureInfo() {
     return signatureInfo;
   }
-
 }
