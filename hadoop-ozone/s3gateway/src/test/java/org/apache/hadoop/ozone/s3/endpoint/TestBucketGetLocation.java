@@ -19,8 +19,11 @@ package org.apache.hadoop.ozone.s3.endpoint;
 
 import static java.net.HttpURLConnection.HTTP_OK;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.assertErrorResponse;
+import static org.apache.hadoop.ozone.s3.util.S3Consts.BUCKET_REGION_HEADER;
+import static org.apache.hadoop.ozone.s3.util.S3Consts.DEFAULT_S3_REGION;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.EXPECTED_BUCKET_OWNER_HEADER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
@@ -28,6 +31,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.SplittableRandom;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import javax.xml.bind.JAXBContext;
@@ -41,6 +45,8 @@ import org.apache.hadoop.ozone.s3.util.S3Consts;
 import org.apache.hadoop.ozone.s3.util.S3Consts.QueryParams;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Tests for {@code GET /{bucket}?location} ({@code GetBucketLocation}). */
 public class TestBucketGetLocation {
@@ -120,6 +126,42 @@ public class TestBucketGetLocation {
 
     assertErrorResponse(S3ErrorTable.NOT_IMPLEMENTED, () -> bucketEndpoint.put(BUCKET_NAME, null));
     assertErrorResponse(S3ErrorTable.NOT_IMPLEMENTED, () -> bucketEndpoint.delete(BUCKET_NAME));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13L, 14L, 15L})
+  public void regionDiscoveryPropertyFuzzKeepsHeadAndLocationConsistent(long seed) throws Exception {
+    SplittableRandom rng = new SplittableRandom(seed);
+    String[] scopes = {
+        null, "", "malformed", "20261229//s3/aws4_request", "20261229/   /s3/aws4_request",
+        "20261229/us-east-1/s3/aws4_request", "20261229/eu-west-1/s3/aws4_request",
+        "20261229/ap-northeast-1/s3/aws4_request", "20261229/eu<tag>&1/s3/aws4_request"
+    };
+    for (int i = 0; i < 60; i++) {
+      String scope = scopes[rng.nextInt(scopes.length)];
+      SignatureInfo sig = scope == null
+          ? new SignatureInfo.Builder(SignatureInfo.Version.NONE).build()
+          : new SignatureInfo.Builder(SignatureInfo.Version.V4).setCredentialScope(scope).build();
+      BucketEndpoint ep = EndpointBuilder.newBucketEndpointBuilder()
+          .setClient(clientStub)
+          .setSignatureInfo(sig)
+          .build();
+
+      Response headResp = ep.head(BUCKET_NAME);
+      assertEquals(HTTP_OK, headResp.getStatus(), "seed=" + seed + " i=" + i);
+      String headRegion = headResp.getHeaderString(BUCKET_REGION_HEADER);
+
+      ep.queryParamsForTest().set(QueryParams.LOCATION, "");
+      Response locResp = ep.get(BUCKET_NAME);
+      assertEquals(HTTP_OK, locResp.getStatus(), "seed=" + seed + " i=" + i);
+      BucketLocationResponse entity = assertInstanceOf(BucketLocationResponse.class, locResp.getEntity());
+      String expectedConstraint = DEFAULT_S3_REGION.equals(headRegion) ? null : headRegion;
+      assertEquals(expectedConstraint, entity.getLocationConstraint(),
+          "seed=" + seed + " i=" + i + " scope=" + scope);
+
+      String xml = marshal(entity);
+      assertFalse(xml.contains("<tag>"), "XML must escape special characters: " + xml);
+    }
   }
 
   private static String marshal(BucketLocationResponse entity) throws Exception {
