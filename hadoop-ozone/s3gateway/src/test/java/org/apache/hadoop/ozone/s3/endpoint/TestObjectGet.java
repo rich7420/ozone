@@ -45,6 +45,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -62,6 +63,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.MultivaluedMap;
@@ -668,6 +670,48 @@ public class TestObjectGet {
     Response response = get(rest, BUCKET_NAME, keyPath);
     assertEquals(200, response.getStatus());
     assertEquals("application/x-directory", response.getHeaderString("Content-Type"));
+  }
+
+  @Test
+  public void testZeroByteGetSkipsCopyingAndClosesStream() throws IOException, OS3Exception {
+    String emptyKey = "empty-key";
+    bucket.createKey(emptyKey, 0).close();
+    OzoneKeyDetails keyDetails = spy(bucket.getKey(emptyKey));
+    AtomicBoolean closed = new AtomicBoolean(false);
+    InputStream failOnRead = new InputStream() {
+      @Override
+      public int read() {
+        throw new AssertionError("Zero-byte GET must not read from stream");
+      }
+
+      @Override
+      public int read(byte[] b, int off, int len) {
+        throw new AssertionError("Zero-byte GET must not allocate or read into a buffer");
+      }
+
+      @Override
+      public void close() {
+        closed.set(true);
+      }
+    };
+    doReturn(new OzoneInputStream(failOnRead)).when(keyDetails).getContent();
+    ClientProtocol proxy = mock(ClientProtocol.class);
+    when(proxy.getS3KeyDetailsWithExpiration(BUCKET_NAME, emptyKey))
+        .thenReturn(new S3KeyReadResult<>(keyDetails, null));
+    OzoneConfiguration conf = new OzoneConfiguration();
+    try (OzoneClient client = new OzoneClient(conf, proxy)) {
+      ObjectEndpoint endpoint = EndpointBuilder.newObjectEndpointBuilder()
+          .setClient(client)
+          .setHeaders(headers)
+          .setConfig(conf)
+          .build();
+      Response response = get(endpoint, BUCKET_NAME, emptyKey);
+      assertEquals(200, response.getStatus());
+      ByteArrayOutputStream output = new ByteArrayOutputStream();
+      ((StreamingOutput) response.getEntity()).write(output);
+      assertEquals(0, output.size());
+      assertTrue(closed.get());
+    }
   }
 
   private static String formatHttpDate(Instant instant) {

@@ -49,6 +49,7 @@ import org.apache.hadoop.ozone.s3.commontypes.EncodingTypeObject;
 import org.apache.hadoop.ozone.s3.commontypes.ObjectKeyNameAdapter;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
+import org.apache.hadoop.ozone.s3.util.ContinueToken;
 import org.apache.hadoop.ozone.s3.util.S3Consts.QueryParams;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.junit.jupiter.api.Test;
@@ -1008,6 +1009,25 @@ public class TestBucketList {
     assertThat(response.getContents()).isEmpty();
     assertFalse(response.isTruncated());
     assertNull(response.getNextToken());
+  }
+
+  @Test
+  public void delimiterContinuationTokenSkipsCollapsedPrefixGroupWithoutDoubleScan() throws Exception {
+    setup("p:a", "p:b", "p:c", "q:a");
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
+    bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, ":");
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 1);
+    ListObjectResponse first = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
+
+    assertThat(first.getCommonPrefixes()).extracting(p -> p.getPrefix().getName()).containsExactly("p:");
+    assertTrue(first.isTruncated());
+    assertEquals("p:a", first.getNextMarker());
+    assertEquals("p:c", ContinueToken.decodeFromString(first.getNextToken()).getLastKey());
+
+    bucketEndpoint.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, first.getNextToken());
+    ListObjectResponse second = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
+    assertThat(second.getCommonPrefixes()).extracting(p -> p.getPrefix().getName()).containsExactly("q:");
+    assertFalse(second.isTruncated());
   }
 
   @ParameterizedTest

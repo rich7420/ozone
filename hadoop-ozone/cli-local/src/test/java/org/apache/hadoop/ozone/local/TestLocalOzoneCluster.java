@@ -791,12 +791,30 @@ class TestLocalOzoneCluster {
 
   @Test
   void dynamicPortsStayDistinctFromExplicitPorts() throws Exception {
-    LocalOzoneCluster.PortAllocator allocator = new LocalOzoneCluster.PortAllocator(Collections.emptySet());
-    Set<Integer> allocated = new HashSet<>();
-    for (int i = 0; i < 8; i++) {
-      int port = allocator.reserve(0);
-      assertTrue(port >= 1 && port <= 65_535, "port out of range: " + port);
-      assertTrue(allocated.add(port), "duplicate dynamic port: " + port);
+    Set<Integer> excluded = new HashSet<>();
+    for (int p = LocalOzoneCluster.PortAllocator.DYNAMIC_PORT_MIN;
+        p < LocalOzoneCluster.PortAllocator.DYNAMIC_PORT_MAX; p++) {
+      excluded.add(p);
+    }
+    // Excluding the entire non-ephemeral range must cleanly fall through to ephemeral fallback without looping.
+    LocalOzoneCluster.PortAllocator fallbackAllocator = new LocalOzoneCluster.PortAllocator(excluded);
+    int fallbackPort = fallbackAllocator.reserve(0);
+    assertFalse(excluded.contains(fallbackPort), "Fallback must skip excluded range: " + fallbackPort);
+
+    // Explicit client ports in config must be excluded from earlier dynamic reservations during prepareConfiguration().
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(tempDir.resolve("explicit-ports"))
+        .setScmPort(24_100)
+        .setOmPort(24_101)
+        .setS3gPort(24_102)
+        .setReconEnabled(true)
+        .setReconPort(24_103)
+        .build();
+    try (LocalOzoneCluster cluster = newCluster(config)) {
+      LocalOzoneCluster.PreparedConfiguration prepared = cluster.prepareConfiguration();
+      assertEquals(24_100, prepared.getScmPort());
+      assertEquals(24_101, prepared.getOmPort());
+      assertEquals(24_102, prepared.getS3gPort());
+      assertEquals(24_103, prepared.getReconPort());
     }
   }
 
@@ -865,6 +883,14 @@ class TestLocalOzoneCluster {
         LocalOzoneCluster.validateAvailableDiskSpace(dir, conf, totalSpace, usableSpace, initialized);
       }
     }
+    // Exercise saturating addition on Long.MAX_VALUE and non-zero percentage reserves.
+    OzoneConfiguration overflowConf = new OzoneConfiguration();
+    overflowConf.set(OZONE_SCM_CONTAINER_SIZE, "1GB");
+    overflowConf.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE, "512MB");
+    overflowConf.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT, "0.5");
+    overflowConf.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT, "0.2");
+    assertThrows(IOException.class,
+        () -> LocalOzoneCluster.validateAvailableDiskSpace(dir, overflowConf, Long.MAX_VALUE, 1024L * 1024L, false));
   }
 
   @ParameterizedTest

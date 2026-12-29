@@ -128,6 +128,7 @@ import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -166,6 +167,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -1668,23 +1670,32 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     private final Set<Integer> reserved = new HashSet<>();
     private final Set<Integer> excluded;
     private final CheckedSupplier<Integer, IOException> freePorts;
+    private final String bindHost;
 
     PortAllocator(Set<Integer> excluded) {
       this(excluded, LocalOzoneClusterConfig.DEFAULT_HOST);
     }
 
     PortAllocator(Set<Integer> excluded, String bindHost) {
-      this(excluded, () -> nextFreePort(probeAddresses(bindHost)));
+      this.excluded = excluded;
+      this.freePorts = null;
+      this.bindHost = bindHost;
     }
 
     PortAllocator(Set<Integer> excluded, CheckedSupplier<Integer, IOException> freePorts) {
       this.excluded = excluded;
       this.freePorts = freePorts;
+      this.bindHost = null;
     }
 
     int reserve(int preferredPort) throws IOException {
       if (preferredPort > 0) {
         return reserveConfiguredPort(preferredPort);
+      }
+      if (freePorts == null) {
+        int candidate = nextFreePort(bindHost, port -> !excluded.contains(port) && !reserved.contains(port));
+        reserved.add(candidate);
+        return candidate;
       }
 
       while (true) {
@@ -1717,7 +1728,20 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         return new InetAddress[] {loopbackV4, wildcardV4};
       }
       InetAddress explicit = InetAddress.getByName(bindHost);
+      if (explicit instanceof Inet6Address) {
+        return canBindEphemeral(explicit) ? new InetAddress[] {explicit} : new InetAddress[0];
+      }
       return new InetAddress[] {explicit, loopbackV4, wildcardV4};
+    }
+
+    private static boolean canBindEphemeral(InetAddress address) {
+      try (ServerSocket socket = new ServerSocket()) {
+        socket.setReuseAddress(false);
+        socket.bind(new InetSocketAddress(address, 0), 1);
+        return true;
+      } catch (IOException ex) {
+        return false;
+      }
     }
 
     static boolean isPortBindable(int port, InetAddress... addresses) {
@@ -1739,22 +1763,24 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       return true;
     }
 
-    private static int nextFreePort(InetAddress... probeAddresses) throws IOException {
+    private static int nextFreePort(String bindHost, IntPredicate acceptable) throws IOException {
+      InetAddress[] probeAddresses = probeAddresses(bindHost);
       for (int attempt = 0; attempt < DYNAMIC_PORT_PROBES; attempt++) {
         int candidate = ThreadLocalRandom.current().nextInt(DYNAMIC_PORT_MIN, DYNAMIC_PORT_MAX);
-        if (isPortBindable(candidate, probeAddresses)) {
+        if (acceptable.test(candidate) && isPortBindable(candidate, probeAddresses)) {
           return candidate;
         }
       }
-      InetAddress loopbackV4 = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+      InetSocketAddress fallbackBind = probeAddresses.length > 0
+          ? new InetSocketAddress(probeAddresses[0], 0) : new InetSocketAddress(0);
       for (int attempt = 0; attempt < FALLBACK_EPHEMERAL_PROBES; attempt++) {
         int candidate;
         try (ServerSocket socket = new ServerSocket()) {
           socket.setReuseAddress(false);
-          socket.bind(new InetSocketAddress(loopbackV4, 0), 1);
+          socket.bind(fallbackBind, 1);
           candidate = socket.getLocalPort();
         }
-        if (isPortBindable(candidate, probeAddresses)) {
+        if (acceptable.test(candidate) && isPortBindable(candidate, probeAddresses)) {
           return candidate;
         }
       }

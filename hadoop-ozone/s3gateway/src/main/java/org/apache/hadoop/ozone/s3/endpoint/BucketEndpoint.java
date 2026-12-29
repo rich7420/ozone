@@ -180,7 +180,8 @@ public class BucketEndpoint extends BucketOperationHandler {
 
     String effectiveStartAfter = decodedToken != null ? null : startAfter;
     String prevDir = getPreviousDirectory(decodedToken, prefix, delimiter);
-    String lastKey = null;
+    String lastMarkerKey = null;
+    String lastCursorKey = null;
     boolean truncated = false;
     int count = 0;
     if (maxKeys > 0) {
@@ -194,53 +195,35 @@ public class BucketEndpoint extends BucketOperationHandler {
             continue;
           }
           String relativeKeyName = next.getName().substring(prefix.length());
-
-          if (!StringUtils.isEmpty(delimiter)) {
-            int delimiterIndex = relativeKeyName.indexOf(delimiter);
-            if (delimiterIndex >= 0) {
-              // means key has multiple delimiters in its value.
-              // ex: dir/dir1/dir2, where delimiter is "/" and prefix is dir/
-              // Keys that equal prefix + delimiter (ex: dir/ with prefix dir and
-              // delimiter /) also hit this branch and become a common prefix.
-              String dirName = relativeKeyName.substring(0, delimiterIndex);
-              if (!dirName.equals(prevDir)) {
-                String commonPrefix = prefix + dirName + delimiter;
-                // AWS omits common prefixes at or before start-after; startAfter also holds marker and key-marker.
-                if (StringUtils.startsWith(effectiveStartAfter, commonPrefix)) {
-                  prevDir = dirName;
-                  continue;
-                }
-                if (count == maxKeys) {
-                  truncated = true;
-                  break;
-                }
-                prevDir = dirName;
-                response.addPrefix(EncodingTypeObject.createNullable(commonPrefix, encodingType));
-                count++;
-                lastKey = next.getName();
-              }
-            } else {
-              if (count == maxKeys) {
-                truncated = true;
-                break;
-              }
-              // means our key is matched with prefix if prefix is given and it
-              // does not have any common prefix.
-              addKey(response, next, includeOwner);
-              count++;
-              lastKey = next.getName();
+          int delimiterIndex = StringUtils.isEmpty(delimiter) ? -1 : relativeKeyName.indexOf(delimiter);
+          if (delimiterIndex >= 0) {
+            String dirName = relativeKeyName.substring(0, delimiterIndex);
+            if (dirName.equals(prevDir)) {
+              lastCursorKey = next.getName();
+              continue;
             }
+            String commonPrefix = prefix + dirName + delimiter;
+            // AWS omits common prefixes at or before start-after; startAfter also holds marker and key-marker.
+            if (StringUtils.startsWith(effectiveStartAfter, commonPrefix)) {
+              prevDir = dirName;
+              continue;
+            }
+            if (count == maxKeys) {
+              truncated = true;
+              break;
+            }
+            prevDir = dirName;
+            response.addPrefix(EncodingTypeObject.createNullable(commonPrefix, encodingType));
           } else {
             if (count == maxKeys) {
               truncated = true;
               break;
             }
-            // means our key is matched with prefix if prefix is given and it
-            // does not have any common prefix.
             addKey(response, next, includeOwner);
-            count++;
-            lastKey = next.getName();
           }
+          count++;
+          lastMarkerKey = next.getName();
+          lastCursorKey = next.getName();
         }
       } catch (RuntimeException ex) {
         handleRuntimeException(ex, context, bucketName, prefix);
@@ -249,12 +232,12 @@ public class BucketEndpoint extends BucketOperationHandler {
 
     response.setKeyCount(count);
 
-    if (truncated && lastKey != null) {
+    if (truncated && lastMarkerKey != null) {
       response.setTruncated(true);
-      ContinueToken nextToken = new ContinueToken(lastKey, prevDir);
+      ContinueToken nextToken = new ContinueToken(lastCursorKey, prevDir);
       response.setNextToken(nextToken.encodeToString());
-      // Set nextMarker to be lastKey. for the compatibility of aws api v1
-      response.setNextMarker(lastKey);
+      // Set nextMarker to be lastMarkerKey for compatibility with AWS API v1 and ListObjectVersions.
+      response.setNextMarker(lastMarkerKey);
     } else {
       response.setTruncated(false);
     }

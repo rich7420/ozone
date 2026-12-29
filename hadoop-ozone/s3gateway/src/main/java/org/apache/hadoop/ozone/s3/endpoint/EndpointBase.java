@@ -689,7 +689,7 @@ public abstract class EndpointBase {
       String credentialScope = signatureInfo.getCredentialScope();
       if (credentialScope != null && !credentialScope.isEmpty()) {
         String[] parts = credentialScope.split("/");
-        if (parts.length >= 2 && !parts[1].isEmpty()) {
+        if (parts.length >= 2 && StringUtils.isNotBlank(parts[1])) {
           return parts[1];
         }
       }
