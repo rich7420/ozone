@@ -94,4 +94,25 @@ public class TestEmptyContentTypeFilter {
         wrappedRequest.get().getHeaderNames()));
   }
 
+  @Test
+  public void stripsClientSuppliedOriginalContentTypeHeader() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getContentType()).thenReturn("text/plain");
+    when(request.getHeader(HeaderPreprocessor.ORIGINAL_CONTENT_TYPE)).thenReturn("spoofed");
+    when(request.getHeader(HeaderPreprocessor.CONTENT_TYPE)).thenReturn("text/plain");
+    Vector<String> names = new Vector<>();
+    names.add(HeaderPreprocessor.CONTENT_TYPE);
+    names.add(HeaderPreprocessor.ORIGINAL_CONTENT_TYPE);
+    when(request.getHeaderNames()).thenReturn(names.elements());
+
+    AtomicReference<HttpServletRequest> wrappedRequest = new AtomicReference<>();
+    new EmptyContentTypeFilter().doFilter(request, null,
+        (filteredRequest, response) -> wrappedRequest.set((HttpServletRequest) filteredRequest));
+
+    assertEquals("text/plain", wrappedRequest.get().getHeader(HeaderPreprocessor.CONTENT_TYPE));
+    assertNull(wrappedRequest.get().getHeader(HeaderPreprocessor.ORIGINAL_CONTENT_TYPE));
+    assertEquals(Collections.singletonList(HeaderPreprocessor.CONTENT_TYPE),
+        Collections.list(wrappedRequest.get().getHeaderNames()));
+  }
+
 }

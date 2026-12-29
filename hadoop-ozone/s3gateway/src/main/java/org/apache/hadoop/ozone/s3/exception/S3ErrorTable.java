@@ -66,6 +66,10 @@ public enum S3ErrorTable {
       "AuthorizationHeaderMalformed", "The authorization header you provided " +
       "is invalid.", HTTP_BAD_REQUEST),
 
+  AUTHORIZATION_QUERY_PARAMETERS_ERROR(
+      "AuthorizationQueryParametersError", "Error parsing the X-Amz-Credential " +
+      "or other authorization query parameters.", HTTP_BAD_REQUEST),
+
   MALFORMED_CREDENTIAL_DATE(
       "AuthorizationHeaderMalformed", "The authorization header is malformed; "
       + "Invalid credential date. Date is not the same as X-Amz-Date.",

@@ -53,6 +53,8 @@ public class SignatureInfo {
 
   private String unfilteredURI = null;
 
+  private boolean rawUnfilteredURI = false;
+
   private String stringToSign = null;
 
   private String payloadHash = null;
@@ -83,6 +85,7 @@ public class SignatureInfo {
         .setAlgorithm(signatureInfo.getAlgorithm())
         .setSignPayload(signatureInfo.isSignPayload())
         .setUnfilteredURI(signatureInfo.getUnfilteredURI())
+        .setRawUnfilteredURI(signatureInfo.isRawUnfilteredURI())
         .setStringToSign(signatureInfo.getStringToSign())
         .setPayloadHash(signatureInfo.getPayloadHash())
         .setService(signatureInfo.getService())
@@ -100,6 +103,7 @@ public class SignatureInfo {
     this.algorithm = b.algorithm;
     this.signPayload = b.signPayload;
     this.unfilteredURI = b.unfilteredURI;
+    this.rawUnfilteredURI = b.rawUnfilteredURI;
     this.stringToSign = b.stringToSign;
     this.payloadHash = b.payloadHash;
     this.service = b.service;
@@ -146,12 +150,22 @@ public class SignatureInfo {
     return unfilteredURI;
   }
 
+  public boolean isRawUnfilteredURI() {
+    return rawUnfilteredURI;
+  }
+
   public String getStringToSign() {
     return stringToSign;
   }
 
   public void setUnfilteredURI(String uri) {
     this.unfilteredURI = uri;
+    this.rawUnfilteredURI = false;
+  }
+
+  public void setRawUnfilteredURI(String uri) {
+    this.unfilteredURI = uri;
+    this.rawUnfilteredURI = true;
   }
 
   public void setStrToSign(String strToSign) {
@@ -203,6 +217,7 @@ public class SignatureInfo {
     private String algorithm = "";
     private boolean signPayload = true;
     private String unfilteredURI = null;
+    private boolean rawUnfilteredURI = false;
     private String stringToSign = null;
     private String payloadHash = null;
     private String service = null;
@@ -254,6 +269,11 @@ public class SignatureInfo {
 
     public Builder setUnfilteredURI(String uri) {
       this.unfilteredURI = uri;
+      return this;
+    }
+
+    public Builder setRawUnfilteredURI(boolean rawUnfilteredURI) {
+      this.rawUnfilteredURI = rawUnfilteredURI;
       return this;
     }
 

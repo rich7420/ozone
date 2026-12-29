@@ -75,9 +75,10 @@ public class VirtualHostStyleFilter implements ContainerRequestFilter {
     String domain = getDomainName(host);
 
     if (domain == null) {
-      // The domain list and request URI go to the log only, not to the unauthenticated client.
+      // Log only the raw path (never query parameters, which may contain presigned credentials/signatures).
+      URI requestUri = requestContext.getUriInfo().getRequestUri();
       LOG.debug("Invalid S3 Gateway request {}: no matching domain {} for the host {}",
-          requestContext.getUriInfo().getRequestUri(), Arrays.toString(domains), host);
+          requestUri != null ? requestUri.getRawPath() : null, Arrays.toString(domains), host);
       throw getException("No matching domain for the host {" + host + "}");
     }
 

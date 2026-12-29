@@ -17,7 +17,6 @@
 
 package org.apache.hadoop.ozone.s3.signature;
 
-import static java.time.temporal.ChronoUnit.SECONDS;
 import static org.apache.commons.lang3.StringUtils.isEmpty;
 import static org.apache.commons.lang3.StringUtils.isNotEmpty;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.REQUEST_TIME_TOO_SKEWED;
@@ -25,11 +24,13 @@ import static org.apache.hadoop.ozone.s3.signature.SignatureProcessor.AWS4_SIGNI
 import static org.apache.hadoop.ozone.s3.signature.SignatureProcessor.DATE_FORMATTER;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.Collection;
+import java.util.Objects;
 import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.hadoop.ozone.s3.signature.SignatureInfo.Version;
@@ -41,19 +42,25 @@ import org.apache.hadoop.util.StringUtils;
 public class AuthorizationV4HeaderParser implements SignatureParser {
 
   /** Max allowed clock skew for SigV4 authorization-header requests (15 minutes). */
-  private static final long SIGV4_MAX_REQUEST_SKEW_SECONDS = 15 * 60;
+  static final long SIGV4_MAX_REQUEST_SKEW_SECONDS = 15 * 60;
 
   private static final String CREDENTIAL = "Credential=";
   private static final String SIGNEDHEADERS = "SignedHeaders=";
   private static final String SIGNATURE = "Signature=";
   private static final String AWS_REQUEST = "aws4_request";
-  private String authHeader;
-
-  private String dateHeader;
+  private final String authHeader;
+  private final String dateHeader;
+  private final Clock clock;
 
   public AuthorizationV4HeaderParser(String authHeader, String dateHeader) {
+    this(authHeader, dateHeader, Clock.systemUTC());
+  }
+
+  @VisibleForTesting
+  public AuthorizationV4HeaderParser(String authHeader, String dateHeader, Clock clock) {
     this.authHeader = authHeader;
     this.dateHeader = dateHeader;
+    this.clock = Objects.requireNonNull(clock, "clock");
   }
 
   /**
@@ -212,11 +219,10 @@ public class AuthorizationV4HeaderParser implements SignatureParser {
       throw new MalformedResourceException("Missing X-Amz-Date header.", authHeader);
     }
     try {
-      LocalDateTime date = LocalDateTime.parse(dateHeader,
-          StringToSignProducer.TIME_FORMATTER);
-      LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-      if (date.isBefore(now.minus(SIGV4_MAX_REQUEST_SKEW_SECONDS, SECONDS))
-          || date.isAfter(now.plus(SIGV4_MAX_REQUEST_SKEW_SECONDS, SECONDS))) {
+      Instant requestTime = ZonedDateTime.parse(dateHeader, StringToSignProducer.TIME_FORMATTER).toInstant();
+      Instant now = clock.instant();
+      if (requestTime.isBefore(now.minusSeconds(SIGV4_MAX_REQUEST_SKEW_SECONDS))
+          || requestTime.isAfter(now.plusSeconds(SIGV4_MAX_REQUEST_SKEW_SECONDS))) {
         throw new MalformedResourceException(REQUEST_TIME_TOO_SKEWED, dateHeader);
       }
     } catch (DateTimeParseException ex) {

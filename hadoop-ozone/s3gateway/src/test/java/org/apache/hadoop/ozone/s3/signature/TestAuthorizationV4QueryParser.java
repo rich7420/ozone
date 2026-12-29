@@ -17,13 +17,18 @@
 
 package org.apache.hadoop.ozone.s3.signature;
 
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.AUTHORIZATION_QUERY_PARAMETERS_ERROR;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.MALFORMED_CREDENTIAL_DATE;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.REQUEST_TIME_TOO_SKEWED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
 import java.util.Map;
@@ -327,6 +332,44 @@ public class TestAuthorizationV4QueryParser {
         + CREDENTIAL_DATE + "/us-east-1/s3/aws4_request\n"
         + Hex.encodeHexString(md.digest()),
         stringToSign);
+  }
+
+  @Test
+  public void testPresignedExpiryBoundaryFutureSkewAndMalformedExpires() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+    params.put("X-Amz-Credential", "admin/20261230/us-east-1/s3/aws4_request");
+    params.put("X-Amz-Date", "20261230T000000Z");
+    params.put("X-Amz-Expires", "60");
+    params.put("X-Amz-SignedHeaders", "host");
+    params.put("X-Amz-Signature",
+        "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
+
+    Clock oneSecBeforeExpiry = Clock.fixed(Instant.parse("2026-12-30T00:00:59Z"), ZoneOffset.UTC);
+    assertEquals("admin", new AuthorizationV4QueryParser(params, oneSecBeforeExpiry).parseSignature().getAwsAccessId());
+
+    Clock atExactExpiry = Clock.fixed(Instant.parse("2026-12-30T00:01:00Z"), ZoneOffset.UTC);
+    assertThrows(AccessDeniedResourceException.class,
+        () -> new AuthorizationV4QueryParser(params, atExactExpiry).parseSignature());
+
+    Clock tooFarInPastForFutureSignedUrl = Clock.fixed(Instant.parse("2026-12-29T23:44:59Z"), ZoneOffset.UTC);
+    MalformedResourceException futureSkew = assertThrows(MalformedResourceException.class,
+        () -> new AuthorizationV4QueryParser(params, tooFarInPastForFutureSignedUrl).parseSignature());
+    assertEquals(REQUEST_TIME_TOO_SKEWED, futureSkew.getErrorCode());
+
+    for (String badExpires : new String[]{"abc", "+60", "99999999999999999999999"}) {
+      Map<String, String> bad = new HashMap<>(params);
+      bad.put("X-Amz-Expires", badExpires);
+      MalformedResourceException ex = assertThrows(MalformedResourceException.class,
+          () -> new AuthorizationV4QueryParser(bad, oneSecBeforeExpiry).parseSignature());
+      assertEquals(AUTHORIZATION_QUERY_PARAMETERS_ERROR, ex.getErrorCode());
+    }
+
+    Map<String, String> missingCred = new HashMap<>(params);
+    missingCred.remove("X-Amz-Credential");
+    MalformedResourceException missingCredEx = assertThrows(MalformedResourceException.class,
+        () -> new AuthorizationV4QueryParser(missingCred, oneSecBeforeExpiry).parseSignature());
+    assertEquals(AUTHORIZATION_QUERY_PARAMETERS_ERROR, missingCredEx.getErrorCode());
   }
 
 }

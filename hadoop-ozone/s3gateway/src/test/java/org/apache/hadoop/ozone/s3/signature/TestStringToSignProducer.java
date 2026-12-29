@@ -23,6 +23,7 @@ import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.S3_AUTHINFO_CREA
 import static org.apache.hadoop.ozone.s3.signature.SignatureProcessor.DATE_FORMATTER;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.UNSIGNED_PAYLOAD;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -33,7 +34,10 @@ import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.AbstractMap.SimpleImmutableEntry;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -410,5 +414,112 @@ public class TestStringToSignProducer {
     }
 
     assertEquals(expectedResult, actualResult);
+  }
+
+  @Test
+  public void testContentTypeCaseAndHeaderWhitespaceAndRepeatedHeaders() {
+    MultivaluedMap<String, String> rawHeaders = new MultivaluedHashMap<>();
+    rawHeaders.putSingle("Host", "  localhost:9878  ");
+    rawHeaders.putSingle("Content-Type", "  multipart/form-data;\t  boundary=AbC123  ");
+    rawHeaders.putSingle("X-Amz-Date", DATETIME);
+    rawHeaders.putSingle("X-Amz-Content-Sha256", UNSIGNED_PAYLOAD);
+    rawHeaders.add("X-Custom", "  first \t value  ");
+    rawHeaders.add("X-Custom", "   second   value ");
+
+    LowerCaseKeyStringMap headers = LowerCaseKeyStringMap.fromHeaderMap(rawHeaders);
+    String canonical = StringToSignProducer.buildCanonicalRequestForRawUri(
+        "PUT",
+        "/bucket/key",
+        "content-type;host;x-amz-content-sha256;x-amz-date;x-custom",
+        headers,
+        Collections.emptyList(),
+        UNSIGNED_PAYLOAD);
+
+    assertEquals(
+        "PUT\n"
+            + "/bucket/key\n"
+            + "\n"
+            + "content-type:multipart/form-data; boundary=AbC123\n"
+            + "host:localhost:9878\n"
+            + "x-amz-content-sha256:" + UNSIGNED_PAYLOAD + "\n"
+            + "x-amz-date:" + DATETIME + "\n"
+            + "x-custom:first value,second value\n"
+            + "\n"
+            + "content-type;host;x-amz-content-sha256;x-amz-date;x-custom\n"
+            + UNSIGNED_PAYLOAD,
+        canonical);
+  }
+
+  @Test
+  public void testRepeatedQueryParamsAndEncodeBeforeSort() {
+    Map<String, String> headers = new HashMap<>();
+    headers.put("host", "localhost:9878");
+    headers.put("x-amz-date", DATETIME);
+
+    List<Map.Entry<String, String>> queryParams = Arrays.asList(
+        new SimpleImmutableEntry<>("a-", "1"),
+        new SimpleImmutableEntry<>("a:", "2"),
+        new SimpleImmutableEntry<>("dup", "z"),
+        new SimpleImmutableEntry<>("dup", "a"),
+        new SimpleImmutableEntry<>("X-Amz-Signature", "ignored"));
+
+    String canonical = StringToSignProducer.buildCanonicalRequestForRawUri(
+        "GET",
+        "/bucket",
+        "host;x-amz-date",
+        headers,
+        queryParams,
+        UNSIGNED_PAYLOAD);
+
+    // Encoded "a%3A" ('%' = 0x25) sorts before "a-" ('-' = 0x2D); repeated "dup" entries sort by value.
+    assertEquals(
+        "GET\n"
+            + "/bucket\n"
+            + "a%3A=2&a-=1&dup=a&dup=z\n"
+            + "host:localhost:9878\n"
+            + "x-amz-date:" + DATETIME + "\n"
+            + "\n"
+            + "host;x-amz-date\n"
+            + UNSIGNED_PAYLOAD,
+        canonical);
+  }
+
+  @Test
+  public void testRawUriCanonicalizationPreservesEncodedSlashesAndEscapes() {
+    assertEquals("/bucket/a%2Fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%2Fb"));
+    assertEquals("/bucket/a%2Fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%2fb"));
+    assertEquals("/bucket/a%252Fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%252Fb"));
+    assertEquals("/bucket/a%2Bb%2Ac~d/foo%20bar",
+        StringToSignProducer.canonicalizeRawUri("/bucket/a+b*c%7Ed/foo%20bar"));
+    assertEquals("/bucket/%E9%9B%AA/%F0%9F%98%80",
+        StringToSignProducer.canonicalizeRawUri("/bucket/%e9%9b%aa/%f0%9f%98%80"));
+    assertEquals("//bucket//key/", StringToSignProducer.canonicalizeRawUri("//bucket//key/"));
+    assertEquals("/", StringToSignProducer.canonicalizeRawUri(""));
+  }
+
+  @Test
+  public void testValidateSignedHeadersUsesExactHeaderNamesNotSubstrings() {
+    Map<String, String> headersWithUnsignedAmz = new HashMap<>();
+    headersWithUnsignedAmz.put("host", "localhost:9878");
+    headersWithUnsignedAmz.put("x-amz-date", DATETIME);
+    headersWithUnsignedAmz.put("x-amz-meta-signed", "x-amz-meta-unsigned:spoof");
+    headersWithUnsignedAmz.put("x-amz-meta-unsigned", "real");
+
+    OS3Exception unsignedAmz = assertThrows(OS3Exception.class, () ->
+        StringToSignProducer.buildCanonicalRequestForRawUri(
+            "GET", "/", "host;x-amz-date;x-amz-meta-signed",
+            headersWithUnsignedAmz, Collections.emptyList(), UNSIGNED_PAYLOAD));
+    assertEquals(S3_AUTHINFO_CREATION_ERROR.getCode(), unsignedAmz.getCode());
+
+    Map<String, String> headersMissingSignedHost = new HashMap<>();
+    headersMissingSignedHost.put("host", "localhost:9878");
+    headersMissingSignedHost.put("x-amz-date", DATETIME);
+    headersMissingSignedHost.put("x-custom", "host:spoof");
+
+    OS3Exception missingHost = assertThrows(OS3Exception.class, () ->
+        StringToSignProducer.buildCanonicalRequestForRawUri(
+            "GET", "/", "x-amz-date;x-custom",
+            headersMissingSignedHost, Collections.emptyList(), UNSIGNED_PAYLOAD));
+    assertEquals(S3_AUTHINFO_CREATION_ERROR.getCode(), missingHost.getCode());
   }
 }

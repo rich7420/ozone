@@ -24,8 +24,6 @@ import java.security.NoSuchAlgorithmException;
 import javax.crypto.spec.SecretKeySpec;
 import org.apache.hadoop.ozone.security.HmacSha256;
 import org.apache.hadoop.util.StringUtils;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * AWS v4 authentication payload validator. For more details refer to AWS
@@ -33,9 +31,6 @@ import org.slf4j.LoggerFactory;
  * sigv4-create-canonical-request.html.
  **/
 public final class AWSV4AuthValidator {
-
-  private static final Logger LOG =
-      LoggerFactory.getLogger(AWSV4AuthValidator.class);
 
   private AWSV4AuthValidator() {
   }
@@ -71,11 +66,7 @@ public final class AWSV4AuthValidator {
         .getBytes(StandardCharsets.UTF_8), dateStamp);
     byte[] kRegion = sign(kDate, regionName);
     byte[] kService = sign(kRegion, serviceName);
-    byte[] kSigning = sign(kService, "aws4_request");
-    if (LOG.isDebugEnabled()) {
-      LOG.debug(StringUtils.byteToHexString(kSigning));
-    }
-    return kSigning;
+    return sign(kService, "aws4_request");
   }
 
   public static boolean validateRequest(String strToSign, String signature,

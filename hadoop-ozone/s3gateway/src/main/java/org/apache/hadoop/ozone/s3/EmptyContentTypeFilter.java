@@ -79,6 +79,58 @@ public class EmptyContentTypeFilter implements Filter {
           return new EnumerationWrapper(super.getHeaderNames());
         }
       }, response);
+    } else if (httpRequest.getHeader(HeaderPreprocessor.ORIGINAL_CONTENT_TYPE) != null) {
+      // Never trust a client-supplied internal header to override Content-Type during SigV4 verification.
+      chain.doFilter(new HttpServletRequestWrapper(httpRequest) {
+        @Override
+        public String getHeader(String name) {
+          if (HeaderPreprocessor.ORIGINAL_CONTENT_TYPE.equalsIgnoreCase(name)) {
+            return null;
+          }
+          return super.getHeader(name);
+        }
+
+        @Override
+        public Enumeration<String> getHeaders(String name) {
+          if (HeaderPreprocessor.ORIGINAL_CONTENT_TYPE.equalsIgnoreCase(name)) {
+            return Collections.emptyEnumeration();
+          }
+          return super.getHeaders(name);
+        }
+
+        @Override
+        public Enumeration<String> getHeaderNames() {
+          Enumeration<String> original = super.getHeaderNames();
+          return new Enumeration<String>() {
+            private String next = advance();
+
+            private String advance() {
+              while (original.hasMoreElements()) {
+                String candidate = original.nextElement();
+                if (!HeaderPreprocessor.ORIGINAL_CONTENT_TYPE.equalsIgnoreCase(candidate)) {
+                  return candidate;
+                }
+              }
+              return null;
+            }
+
+            @Override
+            public boolean hasMoreElements() {
+              return next != null;
+            }
+
+            @Override
+            public String nextElement() {
+              if (next == null) {
+                throw new NoSuchElementException();
+              }
+              String current = next;
+              next = advance();
+              return current;
+            }
+          };
+        }
+      }, response);
     } else {
       chain.doFilter(request, response);
     }

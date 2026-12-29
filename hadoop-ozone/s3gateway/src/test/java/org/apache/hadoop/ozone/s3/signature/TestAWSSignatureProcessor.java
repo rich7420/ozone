@@ -20,16 +20,22 @@ package org.apache.hadoop.ozone.s3.signature;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.assertErrorResponse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.net.URI;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.MultivaluedMap;
 import javax.ws.rs.core.UriInfo;
 import org.apache.hadoop.ozone.s3.HeaderPreprocessor;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
+import org.apache.hadoop.ozone.s3.signature.SignatureInfo.Version;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -87,5 +93,79 @@ public class TestAWSSignatureProcessor {
     processor.setContext(context);
 
     assertErrorResponse(S3ErrorTable.ACCESS_DENIED, processor::parseSignature);
+  }
+
+  @Test
+  public void testPresignedCredentialNotDoubleDecodedFromRawQuery() throws Exception {
+    URI uri = new URI("http://localhost:9878/bucket/a%2Fb"
+        + "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        + "&X-Amz-Credential=user%251%2B2%2F20261230%2Fus-east-1%2Fs3%2Faws4_request"
+        + "&X-Amz-Date=20261230T000000Z"
+        + "&X-Amz-Expires=300"
+        + "&X-Amz-SignedHeaders=host"
+        + "&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    UriInfo uriInfo = mock(UriInfo.class);
+    when(uriInfo.getRequestUri()).thenReturn(uri);
+    when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+    when(uriInfo.getPathParameters()).thenReturn(new MultivaluedHashMap<>());
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    when(context.getUriInfo()).thenReturn(uriInfo);
+    when(context.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+    when(context.getMethod()).thenReturn("GET");
+
+    AWSSignatureProcessor processor = new AWSSignatureProcessor();
+    processor.setContext(context);
+    processor.setClock(Clock.fixed(Instant.parse("2026-12-30T00:01:00Z"), ZoneOffset.UTC));
+
+    SignatureInfo info = processor.parseSignature();
+    assertEquals(Version.V4, info.getVersion());
+    assertEquals("user%1+2", info.getAwsAccessId());
+    assertEquals("/bucket/a%2Fb", info.getUnfilteredURI());
+    assertTrue(info.isRawUnfilteredURI());
+  }
+
+  @Test
+  public void testDuplicatePresignedQueryParamReturns400() throws Exception {
+    URI uri = new URI("http://localhost:9878/bucket/key"
+        + "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        + "&X-Amz-Credential=admin%2F20261230%2Fus-east-1%2Fs3%2Faws4_request"
+        + "&X-Amz-Date=20261230T000000Z"
+        + "&X-Amz-Expires=300"
+        + "&X-Amz-Expires=600"
+        + "&X-Amz-SignedHeaders=host"
+        + "&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    UriInfo uriInfo = mock(UriInfo.class);
+    when(uriInfo.getRequestUri()).thenReturn(uri);
+    when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+    when(uriInfo.getPathParameters()).thenReturn(new MultivaluedHashMap<>());
+    when(uriInfo.getPath()).thenReturn("bucket/key");
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    when(context.getUriInfo()).thenReturn(uriInfo);
+    when(context.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+    when(context.getMethod()).thenReturn("GET");
+
+    AWSSignatureProcessor processor = new AWSSignatureProcessor();
+    processor.setContext(context);
+    processor.setClock(Clock.fixed(Instant.parse("2026-12-30T00:01:00Z"), ZoneOffset.UTC));
+
+    assertErrorResponse(S3ErrorTable.AUTHORIZATION_QUERY_PARAMETERS_ERROR, processor::parseSignature);
+  }
+
+  @Test
+  public void testUnauthenticatedRequestReturnsVersionNoneWithoutPayloadHashError() throws Exception {
+    UriInfo uriInfo = mock(UriInfo.class);
+    when(uriInfo.getRequestUri()).thenReturn(new URI("http://localhost:9878/"));
+    when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    when(context.getUriInfo()).thenReturn(uriInfo);
+    when(context.getHeaders()).thenReturn(new MultivaluedHashMap<>());
+    when(context.getMethod()).thenReturn("GET");
+
+    AWSSignatureProcessor processor = new AWSSignatureProcessor();
+    processor.setContext(context);
+
+    SignatureInfo info = processor.parseSignature();
+    assertEquals(Version.NONE, info.getVersion());
+    assertNull(info.getPayloadHash());
   }
 }
