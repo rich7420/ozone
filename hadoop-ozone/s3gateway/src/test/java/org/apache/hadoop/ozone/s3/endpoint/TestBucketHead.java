@@ -26,6 +26,8 @@ import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.client.OzoneClient;
 import org.apache.hadoop.ozone.client.OzoneClientStub;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
+import org.apache.hadoop.ozone.s3.signature.SignatureInfo;
+import org.apache.hadoop.ozone.s3.util.S3Consts;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -35,11 +37,12 @@ import org.junit.jupiter.api.Test;
 public class TestBucketHead {
 
   private String bucketName = OzoneConsts.BUCKET;
+  private OzoneClient clientStub;
   private BucketEndpoint bucketEndpoint;
 
   @BeforeEach
   public void setup() throws Exception {
-    OzoneClient clientStub = new OzoneClientStub();
+    clientStub = new OzoneClientStub();
     clientStub.getObjectStore().createS3Bucket(bucketName);
 
     // Create HeadBucket and setClient to OzoneClientStub
@@ -53,7 +56,21 @@ public class TestBucketHead {
 
     Response response = bucketEndpoint.head(bucketName);
     assertEquals(200, response.getStatus());
+    assertEquals(S3Consts.DEFAULT_S3_REGION, response.getHeaderString(S3Consts.BUCKET_REGION_HEADER));
+  }
 
+  @Test
+  public void testHeadBucketReturnsSignedRegion() throws Exception {
+    BucketEndpoint euEndpoint = EndpointBuilder.newBucketEndpointBuilder()
+        .setClient(clientStub)
+        .setSignatureInfo(new SignatureInfo.Builder(SignatureInfo.Version.V4)
+            .setCredentialScope("20261229/eu-west-1/s3/aws4_request")
+            .build())
+        .build();
+
+    Response response = euEndpoint.head(bucketName);
+    assertEquals(200, response.getStatus());
+    assertEquals("eu-west-1", response.getHeaderString(S3Consts.BUCKET_REGION_HEADER));
   }
 
   @Test

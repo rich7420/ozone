@@ -160,6 +160,7 @@ public final class S3Consts {
   // Maximum number of buckets per ListBuckets response page.
   public static final int MAX_BUCKETS_LIMIT = 10000;
   public static final String DEFAULT_S3_REGION = "us-east-1";
+  public static final String BUCKET_REGION_HEADER = "x-amz-bucket-region";
   public static final String S3_EXPRESS_SERVICE = "s3express";
 
   // tag limit for bucket
@@ -203,7 +204,6 @@ public final class S3Consts {
     public static final String KEY_MARKER = "key-marker";
     public static final String FETCH_OWNER = "fetch-owner";
     public static final String LIST_TYPE = "list-type";
-    // GetBucketLocation is not implemented
     public static final String LOCATION = "location";
     public static final String MARKER = "marker";
     public static final String MAX_DIRECTORY_BUCKETS = "max-directory-buckets";

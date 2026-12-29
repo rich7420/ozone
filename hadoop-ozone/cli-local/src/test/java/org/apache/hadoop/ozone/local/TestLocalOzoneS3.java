@@ -115,6 +115,11 @@ class TestLocalOzoneS3 {
           LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY, LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY)) {
         client.createBucket(builder -> builder.bucket(bucketName));
 
+        assertEquals(LocalOzoneClusterConfig.LOCAL_S3_REGION,
+            client.headBucket(builder -> builder.bucket(bucketName)).bucketRegion());
+        assertEquals("", client.getBucketLocation(builder -> builder.bucket(bucketName))
+            .locationConstraintAsString());
+
         ListBucketsResponse buckets = client.listBuckets();
         assertTrue(buckets.buckets().stream().anyMatch(bucket -> bucketName.equals(bucket.name())));
 

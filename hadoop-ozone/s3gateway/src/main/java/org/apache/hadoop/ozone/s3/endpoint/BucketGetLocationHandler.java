@@ -17,20 +17,17 @@
 
 package org.apache.hadoop.ozone.s3.endpoint;
 
-import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.NOT_IMPLEMENTED;
-import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.newError;
-
 import java.io.IOException;
+import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.apache.hadoop.ozone.audit.S3GAction;
+import org.apache.hadoop.ozone.client.OzoneBucket;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
+import org.apache.hadoop.ozone.s3.util.S3Consts;
 import org.apache.hadoop.ozone.s3.util.S3Consts.QueryParams;
 
 /**
  * Handles GET bucket {@code ?location} ({@code GetBucketLocation}).
- * <p>
- * This operation is not implemented; previously the request incorrectly fell
- * through to list-objects and returned a {@code ListBucketResult} body.
  */
 class BucketGetLocationHandler extends BucketOperationHandler {
 
@@ -42,7 +39,12 @@ class BucketGetLocationHandler extends BucketOperationHandler {
     }
 
     context.setAction(S3GAction.GET_BUCKET_LOCATION);
-    throw newError(NOT_IMPLEMENTED, "GetBucketLocation");
+    OzoneBucket bucket = context.getBucket(bucketName);
+    S3Owner.verifyBucketOwnerCondition(getHeaders(), bucketName, bucket.getOwner());
+    String region = resolveBucketRegion();
+    // Per AWS S3 GetBucketLocation, us-east-1 returns an empty LocationConstraint element.
+    String locationConstraint = S3Consts.DEFAULT_S3_REGION.equals(region) ? null : region;
+    return Response.ok(new BucketLocationResponse(locationConstraint), MediaType.APPLICATION_XML_TYPE).build();
   }
 
   @Override

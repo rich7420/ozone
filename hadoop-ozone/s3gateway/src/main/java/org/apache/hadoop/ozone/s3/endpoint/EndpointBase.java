@@ -41,6 +41,7 @@ import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_URI;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.newError;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.AWS_TAG_PREFIX;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.CUSTOM_METADATA_HEADER_PREFIX;
+import static org.apache.hadoop.ozone.s3.util.S3Consts.DEFAULT_S3_REGION;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.NULL_VERSION_ID;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.RESERVED_USER_METADATA_KEY_PREFIX;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.STORAGE_CLASS_HEADER;
@@ -677,6 +678,23 @@ public abstract class EndpointBase {
   @VisibleForTesting
   public void setSignatureInfo(SignatureInfo signatureInfo) {
     this.signatureInfo = signatureInfo;
+  }
+
+  /**
+   * Resolves the logical S3 region from the SigV4 credential scope, falling back to
+   * {@code us-east-1} when absent.
+   */
+  protected String resolveBucketRegion() {
+    if (signatureInfo != null) {
+      String credentialScope = signatureInfo.getCredentialScope();
+      if (credentialScope != null && !credentialScope.isEmpty()) {
+        String[] parts = credentialScope.split("/");
+        if (parts.length >= 2 && !parts[1].isEmpty()) {
+          return parts[1];
+        }
+      }
+    }
+    return DEFAULT_S3_REGION;
   }
 
   public OzoneClient getClient() {

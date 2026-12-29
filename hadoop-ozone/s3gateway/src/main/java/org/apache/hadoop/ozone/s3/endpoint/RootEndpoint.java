@@ -227,19 +227,6 @@ public class RootEndpoint extends EndpointBase {
     return Math.min(maxDirectoryBuckets, S3Consts.MAX_DIRECTORY_BUCKETS_LIMIT);
   }
 
-  private String resolveBucketRegion() {
-    if (signatureInfo != null) {
-      String credentialScope = signatureInfo.getCredentialScope();
-      if (credentialScope != null && !credentialScope.isEmpty()) {
-        String[] parts = credentialScope.split("/");
-        if (parts.length >= 2 && !parts[1].isEmpty()) {
-          return parts[1];
-        }
-      }
-    }
-    return S3Consts.DEFAULT_S3_REGION;
-  }
-
   static String buildDirectoryBucketArn(String region, String accountId,
       String bucketName) {
     return String.format("arn:aws:s3express:%s:%s:bucket/%s",

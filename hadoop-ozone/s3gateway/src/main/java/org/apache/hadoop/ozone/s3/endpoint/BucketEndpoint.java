@@ -341,7 +341,9 @@ public class BucketEndpoint extends BucketOperationHandler {
       S3Owner.verifyBucketOwnerCondition(getHeaders(), bucketName, bucket.getOwner());
       auditReadSuccess(context.getAction());
       getMetrics().updateHeadBucketSuccessStats(startNanos);
-      return Response.ok().build();
+      return Response.ok()
+          .header(S3Consts.BUCKET_REGION_HEADER, resolveBucketRegion())
+          .build();
     } catch (OMException e) {
       auditReadFailure(context.getAction(), e);
       throw newError(bucketName, e);

@@ -17,12 +17,27 @@
 
 package org.apache.hadoop.ozone.s3.endpoint;
 
+import static java.net.HttpURLConnection.HTTP_OK;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.assertErrorResponse;
+import static org.apache.hadoop.ozone.s3.util.S3Consts.EXPECTED_BUCKET_OWNER_HEADER;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.io.StringWriter;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
+import javax.xml.bind.JAXBContext;
+import javax.xml.bind.Marshaller;
+import org.apache.hadoop.ozone.client.BucketArgs;
 import org.apache.hadoop.ozone.client.OzoneClient;
 import org.apache.hadoop.ozone.client.OzoneClientStub;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
+import org.apache.hadoop.ozone.s3.signature.SignatureInfo;
+import org.apache.hadoop.ozone.s3.util.S3Consts;
 import org.apache.hadoop.ozone.s3.util.S3Consts.QueryParams;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,12 +45,13 @@ import org.junit.jupiter.api.Test;
 /** Tests for {@code GET /{bucket}?location} ({@code GetBucketLocation}). */
 public class TestBucketGetLocation {
 
-  private static final String BUCKET_NAME = "my bucket";
+  private static final String BUCKET_NAME = "my-bucket";
+  private OzoneClient clientStub;
   private BucketEndpoint bucketEndpoint;
 
   @BeforeEach
   public void setup() throws IOException {
-    final OzoneClient clientStub = new OzoneClientStub();
+    clientStub = new OzoneClientStub();
     clientStub.getObjectStore().createS3Bucket(BUCKET_NAME);
 
     bucketEndpoint = EndpointBuilder.newBucketEndpointBuilder()
@@ -44,9 +60,73 @@ public class TestBucketGetLocation {
   }
 
   @Test
-  public void getBucketLocationIsNotImplemented() {
+  public void getBucketLocationReturnsEmptyConstraintForDefaultRegion() throws Exception {
     bucketEndpoint.queryParamsForTest().set(QueryParams.LOCATION, "");
 
-    assertErrorResponse(S3ErrorTable.NOT_IMPLEMENTED, () -> bucketEndpoint.get(BUCKET_NAME));
+    Response response = bucketEndpoint.get(BUCKET_NAME);
+
+    assertEquals(HTTP_OK, response.getStatus());
+    BucketLocationResponse entity = assertInstanceOf(BucketLocationResponse.class, response.getEntity());
+    assertNull(entity.getLocationConstraint());
+
+    String xml = marshal(entity);
+    assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        + "<LocationConstraint xmlns=\"" + S3Consts.S3_XML_NAMESPACE + "\"/>", xml);
+  }
+
+  @Test
+  public void getBucketLocationReturnsSignedRegionForNonDefaultRegion() throws Exception {
+    BucketEndpoint euEndpoint = EndpointBuilder.newBucketEndpointBuilder()
+        .setClient(clientStub)
+        .setSignatureInfo(new SignatureInfo.Builder(SignatureInfo.Version.V4)
+            .setCredentialScope("20261229/eu-west-1/s3/aws4_request")
+            .build())
+        .build();
+    euEndpoint.queryParamsForTest().set(QueryParams.LOCATION, "");
+
+    Response response = euEndpoint.get(BUCKET_NAME);
+
+    assertEquals(HTTP_OK, response.getStatus());
+    BucketLocationResponse entity = assertInstanceOf(BucketLocationResponse.class, response.getEntity());
+    assertEquals("eu-west-1", entity.getLocationConstraint());
+  }
+
+  @Test
+  public void getBucketLocationFailsForMissingBucket() {
+    bucketEndpoint.queryParamsForTest().set(QueryParams.LOCATION, "");
+
+    assertErrorResponse(S3ErrorTable.NO_SUCH_BUCKET, () -> bucketEndpoint.get("no-such-bucket"));
+  }
+
+  @Test
+  public void getBucketLocationRejectsMismatchedExpectedOwner() throws Exception {
+    String ownedBucket = "owned-bucket";
+    clientStub.getObjectStore().getS3Volume().createBucket(
+        ownedBucket, BucketArgs.newBuilder().setOwner("bucket-owner").build());
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getHeaderString(EXPECTED_BUCKET_OWNER_HEADER)).thenReturn("wrong-owner");
+    BucketEndpoint ownerCheckedEndpoint = EndpointBuilder.newBucketEndpointBuilder()
+        .setClient(clientStub)
+        .setHeaders(headers)
+        .build();
+    ownerCheckedEndpoint.queryParamsForTest().set(QueryParams.LOCATION, "");
+
+    assertErrorResponse(S3ErrorTable.BUCKET_OWNER_MISMATCH, () -> ownerCheckedEndpoint.get(ownedBucket));
+  }
+
+  @Test
+  public void putAndDeleteBucketLocationRemainNotImplemented() {
+    bucketEndpoint.queryParamsForTest().set(QueryParams.LOCATION, "");
+
+    assertErrorResponse(S3ErrorTable.NOT_IMPLEMENTED, () -> bucketEndpoint.put(BUCKET_NAME, null));
+    assertErrorResponse(S3ErrorTable.NOT_IMPLEMENTED, () -> bucketEndpoint.delete(BUCKET_NAME));
+  }
+
+  private static String marshal(BucketLocationResponse entity) throws Exception {
+    JAXBContext context = JAXBContext.newInstance(BucketLocationResponse.class);
+    Marshaller marshaller = context.createMarshaller();
+    StringWriter writer = new StringWriter();
+    marshaller.marshal(entity, writer);
+    return writer.toString();
   }
 }
