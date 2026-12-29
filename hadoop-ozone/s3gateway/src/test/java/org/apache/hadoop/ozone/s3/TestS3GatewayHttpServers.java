@@ -32,11 +32,14 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.enterprise.inject.spi.BeanManager;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
@@ -347,6 +350,109 @@ class TestS3GatewayHttpServers {
     private HttpResponse(int status, String body) {
       this.status = status;
       this.body = body;
+    }
+  }
+
+  @Test
+  void localHealthFilterServesSinglePortProbesAndPreservesS3Namespace() throws Exception {
+    OzoneConfiguration conf = newConf();
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_DOMAIN_NAME, "s3.local");
+    AtomicBoolean trafficEnabled = new AtomicBoolean(false);
+    AtomicBoolean ready = new AtomicBoolean(false);
+    LocalS3HealthFilter filter = new LocalS3HealthFilter(conf, trafficEnabled::get, ready::get);
+
+    OzoneConfigurationHolder.resetConfiguration();
+    OzoneConfigurationHolder.setConfiguration(conf);
+    try (S3GatewayHttpServer server = new S3GatewayHttpServer(conf, "s3gateway", null, filter)) {
+      server.start();
+      InetSocketAddress addr = server.getHttpAddress();
+
+      // Before readiness: liveness is 200 OK, readiness is 503 NOT READY, S3 traffic is gated with 503 XML.
+      for (String livePath : new String[]{"/-/live", "/health/live", "/minio/health/live"}) {
+        assertHttpResponse(addr, "GET", livePath, 200, "OK");
+        assertHttpResponse(addr, "HEAD", livePath, 200, null);
+      }
+      for (String readyPath : new String[]{"/-/ready", "/health/ready", "/minio/health/ready"}) {
+        assertHttpResponse(addr, "GET", readyPath, 503, "NOT READY");
+        assertHttpResponse(addr, "HEAD", readyPath, 503, null);
+      }
+      HttpResponse gated = sendRequest(addr, "GET", "/");
+      assertEquals(503, gated.status, gated.body);
+      assertTrue(gated.body.contains("<Code>ServiceUnavailable</Code>"), gated.body);
+
+      // Signed, query-string, virtual-host, and mutating requests must never be hijacked by health paths.
+      HttpResponse signedHealth = sendRequestWithHeaders(addr, "GET", "/health/ready",
+          "Authorization", "AWS4-HMAC-SHA256 Credential=admin/20261230/us-east-1/s3/aws4_request");
+      assertEquals(503, signedHealth.status, signedHealth.body);
+      assertTrue(signedHealth.body.contains("<Code>ServiceUnavailable</Code>"), signedHealth.body);
+
+      HttpResponse queryHealth = sendRequest(addr, "GET", "/health/ready?X-Amz-Signature=deadbeef");
+      assertEquals(503, queryHealth.status, queryHealth.body);
+      assertTrue(queryHealth.body.contains("<Code>ServiceUnavailable</Code>"), queryHealth.body);
+
+      HttpResponse vhostHealth = sendRawHttpGet(addr, "/health/ready", "bucket.s3.local");
+      assertEquals(503, vhostHealth.status, vhostHealth.body);
+      assertTrue(vhostHealth.body.contains("<Code>ServiceUnavailable</Code>"), vhostHealth.body);
+
+      HttpResponse putHealth = sendRequest(addr, "PUT", "/health/ready");
+      assertEquals(503, putHealth.status, putHealth.body);
+      assertTrue(putHealth.body.contains("<Code>ServiceUnavailable</Code>"), putHealth.body);
+
+      // Once traffic and readiness flip on: readiness returns 200 READY, S3 traffic reaches Jersey.
+      trafficEnabled.set(true);
+      ready.set(true);
+      for (String readyPath : new String[]{"/-/ready", "/health/ready", "/minio/health/ready"}) {
+        assertHttpResponse(addr, "GET", readyPath, 200, "READY");
+        assertHttpResponse(addr, "HEAD", readyPath, 200, null);
+      }
+      HttpResponse unauthS3 = sendRequest(addr, "GET", "/");
+      assertEquals(403, unauthS3.status, unauthS3.body);
+    } finally {
+      OzoneConfigurationHolder.resetConfiguration();
+    }
+  }
+
+  private static HttpResponse sendRawHttpGet(InetSocketAddress addr, String path, String hostHeader)
+      throws IOException {
+    try (Socket socket = new Socket("127.0.0.1", addr.getPort())) {
+      socket.setSoTimeout(5_000);
+      String rawRequest = "GET " + path + " HTTP/1.1\r\n"
+          + "Host: " + hostHeader + "\r\n"
+          + "Connection: close\r\n\r\n";
+      OutputStream out = socket.getOutputStream();
+      out.write(rawRequest.getBytes(UTF_8));
+      out.flush();
+      String rawResponse = new String(socket.getInputStream().readAllBytes(), UTF_8);
+      int lineEnd = rawResponse.indexOf("\r\n");
+      String statusLine = lineEnd >= 0 ? rawResponse.substring(0, lineEnd) : rawResponse;
+      int status = Integer.parseInt(statusLine.split(" ")[1]);
+      int bodyStart = rawResponse.indexOf("\r\n\r\n");
+      String body = bodyStart >= 0 ? rawResponse.substring(bodyStart + 4) : "";
+      return new HttpResponse(status, body);
+    }
+  }
+
+  private static HttpResponse sendRequestWithHeaders(InetSocketAddress addr, String method, String path,
+      String headerName, String headerValue) throws IOException {
+    URI uri = URI.create("http://127.0.0.1:" + addr.getPort() + path);
+    HttpURLConnection conn = (HttpURLConnection) uri.toURL().openConnection(Proxy.NO_PROXY);
+    try {
+      conn.setRequestMethod(method);
+      if (headerName != null && headerValue != null) {
+        conn.setRequestProperty(headerName, headerValue);
+      }
+      if ("PUT".equals(method)) {
+        conn.setDoOutput(true);
+        conn.setFixedLengthStreamingMode(0);
+        conn.getOutputStream().close();
+      }
+      int status = conn.getResponseCode();
+      InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+      String body = stream == null ? "" : new String(stream.readAllBytes(), UTF_8);
+      return new HttpResponse(status, body);
+    } finally {
+      conn.disconnect();
     }
   }
 

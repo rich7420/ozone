@@ -20,6 +20,8 @@ package org.apache.hadoop.ozone.local;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -47,6 +49,7 @@ import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.conf.StorageUnit;
 import org.apache.hadoop.ozone.ClientConfigForTesting;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
+import org.apache.hadoop.ozone.s3.S3GatewayConfigKeys;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -166,15 +169,30 @@ class TestLocalOzoneS3 {
             s3.getObjectAsBytes(request -> request.bucket("auth-smoke").key("object")).asUtf8String());
       }
 
-      // Canary secret and derived signing key must never appear on s3g-web /conf or /jmx.
-      String webBase = cluster.getS3HealthEndpoint().replace("/health/ready", "");
-      String derivedKeyHex = HexFormat.of().formatHex(deriveSigningKey(
-          canarySecret, DATE_STAMP_FORMAT.format(Instant.now()), region, "s3"));
-      for (String path : new String[]{"/conf", "/conf?format=json", "/jmx"}) {
-        HttpResult adminResp = sendRawRequest(webBase + path, "GET", null, null);
-        assertEquals(200, adminResp.status, path);
-        assertFalse(adminResp.body.contains(canarySecret), "Canary secret leaked in " + path);
-        assertFalse(adminResp.body.contains(derivedKeyHex), "Derived signing key leaked in " + path);
+      // Default local runtime runs headless without s3g-web and exposes single-port readiness/liveness probes.
+      assertNull(cluster.getS3WebAdminBoundAddress());
+      assertEquals(cluster.getS3Endpoint() + "/-/ready", cluster.getS3HealthEndpoint());
+      for (String livePath : new String[]{"/-/live", "/health/live", "/minio/health/live"}) {
+        HttpResult live = sendRawRequest(cluster.getS3Endpoint() + livePath, "GET", null, null);
+        assertEquals(HttpURLConnection.HTTP_OK, live.status, livePath);
+        assertEquals("OK", live.body.trim(), livePath);
+      }
+      for (String readyPath : new String[]{"/-/ready", "/health/ready", "/minio/health/ready"}) {
+        HttpResult ready = sendRawRequest(cluster.getS3Endpoint() + readyPath, "GET", null, null);
+        assertEquals(HttpURLConnection.HTTP_OK, ready.status, readyPath);
+        assertEquals("READY", ready.body.trim(), readyPath);
+      }
+
+      // Signed S3 operations on buckets named 'health' or 'minio' must still succeed without probe collision.
+      try (S3Client s3 = s3Client(cluster.getS3Endpoint(), accessKey, canarySecret, region, null)) {
+        s3.createBucket(request -> request.bucket("health"));
+        s3.putObject(request -> request.bucket("health").key("ready"), RequestBody.fromString("bucket-object"));
+        assertEquals("bucket-object",
+            s3.getObjectAsBytes(request -> request.bucket("health").key("ready")).asUtf8String());
+        s3.createBucket(request -> request.bucket("minio"));
+        s3.putObject(request -> request.bucket("minio").key("health/ready"), RequestBody.fromString("minio-object"));
+        assertEquals("minio-object",
+            s3.getObjectAsBytes(request -> request.bucket("minio").key("health/ready")).asUtf8String());
       }
     }
   }
@@ -258,20 +276,34 @@ class TestLocalOzoneS3 {
     OzoneConfiguration conf = new OzoneConfiguration();
     ClientConfigForTesting.newBuilder(StorageUnit.MB).applyTo(conf);
 
+    OzoneConfiguration webAdminConf = new OzoneConfiguration(conf);
+    webAdminConf.setBoolean(S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, true);
     LocalOzoneClusterConfig initialConfig = LocalOzoneClusterConfig.builder(dataDir)
         .setS3AccessKey("alice")
         .setS3SecretKey("secretA-initial")
         .addBucket("app-data")
         .addBucket("app-logs")
         .build();
-    try (LocalOzoneCluster cluster = new LocalOzoneCluster(initialConfig, conf)) {
+    try (LocalOzoneCluster cluster = new LocalOzoneCluster(initialConfig, webAdminConf)) {
       cluster.start();
 
       String healthUrl = cluster.getS3HealthEndpoint();
-      assertTrue(healthUrl.endsWith("/health/ready"), healthUrl);
+      assertEquals(cluster.getS3Endpoint() + "/-/ready", healthUrl);
       HttpResult health = sendRawRequest(healthUrl, "GET", null, null);
       assertEquals(HttpURLConnection.HTTP_OK, health.status);
       assertEquals("READY", health.body.trim());
+
+      // Opt-in s3g-web must never expose the local secret or its derived signing key on /conf or /jmx.
+      assertNotNull(cluster.getS3WebAdminBoundAddress());
+      String webBase = "http://127.0.0.1:" + cluster.getS3WebAdminBoundAddress().getPort();
+      String derivedKeyHex = HexFormat.of().formatHex(deriveSigningKey(
+          "secretA-initial", DATE_STAMP_FORMAT.format(Instant.now()), LocalOzoneClusterConfig.LOCAL_S3_REGION, "s3"));
+      for (String path : new String[]{"/conf", "/conf?format=json", "/jmx", "/health/ready"}) {
+        HttpResult adminResp = sendRawRequest(webBase + path, "GET", null, null);
+        assertEquals(200, adminResp.status, path);
+        assertFalse(adminResp.body.contains("secretA-initial"), "Secret leaked in " + path);
+        assertFalse(adminResp.body.contains(derivedKeyHex), "Derived signing key leaked in " + path);
+      }
 
       try (S3Client client = s3Client(cluster.getS3Endpoint(), "alice", "secretA-initial",
           LocalOzoneClusterConfig.LOCAL_S3_REGION, null)) {

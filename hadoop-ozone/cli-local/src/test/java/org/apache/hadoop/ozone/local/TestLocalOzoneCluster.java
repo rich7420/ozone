@@ -78,6 +78,7 @@ import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDR
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_HTTP_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_STANDARD_STORAGE_CLASS_USE_CLIENT_DEFAULT_KEY;
+import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -573,6 +574,7 @@ class TestLocalOzoneCluster {
     assertFalse(conf.getBoolean(OZONE_SCM_HTTP_ENABLED_KEY, true));
     assertFalse(conf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, true));
     assertFalse(conf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, true));
+    assertFalse(conf.getBoolean(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, true));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, 0));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, 0));
     assertEquals(4, conf.getInt(LocalOzoneCluster.DATANODE_READ_CHUNK_THREADS_PER_VOLUME_KEY, 0));
@@ -594,6 +596,7 @@ class TestLocalOzoneCluster {
     userSeed.set(OZONE_SCM_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
     userSeed.set(OZONE_OM_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
     userSeed.set(HDDS_DATANODE_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
+    userSeed.set(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
 
     OzoneConfiguration userConf = prepared(userSeed);
 
@@ -602,6 +605,7 @@ class TestLocalOzoneCluster {
     assertTrue(userConf.getBoolean(OZONE_SCM_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
+    assertTrue(userConf.getBoolean(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false));
   }
 
   @Test

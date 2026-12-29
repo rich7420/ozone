@@ -19,9 +19,12 @@ package org.apache.hadoop.ozone.s3;
 
 import jakarta.annotation.Nullable;
 import java.io.IOException;
+import java.util.EnumSet;
+import javax.servlet.DispatcherType;
 import org.apache.hadoop.hdds.conf.MutableConfigurationSource;
 import org.apache.hadoop.hdds.server.http.BaseHttpServer;
 import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
+import org.eclipse.jetty.ee8.servlet.FilterHolder;
 
 /**
  * Http server to provide S3-compatible API.
@@ -50,14 +53,24 @@ public class S3GatewayHttpServer extends BaseHttpServer {
 
   public S3GatewayHttpServer(MutableConfigurationSource conf, String name)
       throws IOException {
-    this(conf, name, null);
+    this(conf, name, null, null);
   }
 
   S3GatewayHttpServer(MutableConfigurationSource conf, String name,
       @Nullable LocalS3AuthVerifier localAuthVerifier) throws IOException {
+    this(conf, name, localAuthVerifier, null);
+  }
+
+  S3GatewayHttpServer(MutableConfigurationSource conf, String name,
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      @Nullable LocalS3HealthFilter localHealthFilter) throws IOException {
     super(conf, name);
     if (isEnabled()) {
       WeldCdiIntegration.enable(getWebAppContext(), name);
+      if (localHealthFilter != null) {
+        getWebAppContext().addFilter(new FilterHolder(localHealthFilter), "/*",
+            EnumSet.of(DispatcherType.REQUEST));
+      }
       if (localAuthVerifier != null) {
         getWebAppContext().setAttribute(LOCAL_S3_AUTH_REQUIRED_ATTRIBUTE, Boolean.TRUE);
         getWebAppContext().setAttribute(LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE, localAuthVerifier);

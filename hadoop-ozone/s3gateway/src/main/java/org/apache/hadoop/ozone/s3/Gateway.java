@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.function.BooleanSupplier;
 import org.apache.hadoop.hdds.cli.GenericCli;
 import org.apache.hadoop.hdds.cli.HddsVersionProvider;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
@@ -75,6 +76,8 @@ public class Gateway extends GenericCli implements Callable<Void> {
   private S3GatewayMetrics metrics;
   private S3GatewayVersionMetrics versionMetrics;
   private NettyMetrics nettyMetrics;
+  private volatile boolean localHealthEndpointActive;
+  private volatile BooleanSupplier localReadinessCheck;
 
   private final JvmPauseMonitor jvmPauseMonitor = newJvmPauseMonitor("S3G");
 
@@ -110,7 +113,7 @@ public class Gateway extends GenericCli implements Callable<Void> {
    * that own the gateway lifecycle (such as {@code ozone local}).
    */
   public void startEmbedded() throws Exception {
-    startEmbeddedInternal(getOzoneConf(), null);
+    startEmbeddedInternal(getOzoneConf(), null, null, null);
   }
 
   /**
@@ -122,10 +125,24 @@ public class Gateway extends GenericCli implements Callable<Void> {
    */
   public void startEmbeddedForLocal(OzoneConfiguration conf,
       @Nullable LocalS3AuthVerifier localAuthVerifier) throws Exception {
+    startEmbeddedForLocal(conf, localAuthVerifier, () -> true, () -> true);
+  }
+
+  /**
+   * Initializes and starts the S3 Gateway for {@code ozone local} with an optional in-memory
+   * SigV4 verifier and single-port headless health/readiness suppliers.
+   */
+  public void startEmbeddedForLocal(OzoneConfiguration conf,
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      BooleanSupplier localTrafficEnabled,
+      BooleanSupplier localReadinessSupplier) throws Exception {
     Objects.requireNonNull(conf, "conf");
+    Objects.requireNonNull(localTrafficEnabled, "localTrafficEnabled");
+    Objects.requireNonNull(localReadinessSupplier, "localReadinessSupplier");
     validateLocalAuthConfiguration(conf, localAuthVerifier);
     OzoneConfigurationHolder.resetConfiguration();
-    startEmbeddedInternal(new OzoneConfiguration(conf), localAuthVerifier);
+    startEmbeddedInternal(new OzoneConfiguration(conf), localAuthVerifier, localTrafficEnabled,
+        localReadinessSupplier);
   }
 
   public static void validateLocalAuthConfiguration(OzoneConfiguration conf,
@@ -153,7 +170,9 @@ public class Gateway extends GenericCli implements Callable<Void> {
   }
 
   private void startEmbeddedInternal(OzoneConfiguration ozoneConfiguration,
-      @Nullable LocalS3AuthVerifier localAuthVerifier) throws Exception {
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      @Nullable BooleanSupplier localTrafficEnabled,
+      @Nullable BooleanSupplier localReadinessSupplier) throws Exception {
     OzoneConfigurationHolder.setConfiguration(ozoneConfiguration);
     TracingUtil.installMdcContextStorage();
     TracingUtil.initTracing("S3gateway", OzoneConfigurationHolder.configuration());
@@ -161,8 +180,19 @@ public class Gateway extends GenericCli implements Callable<Void> {
     loginS3GUser(OzoneConfigurationHolder.configuration());
     setHttpBaseDir(OzoneConfigurationHolder.configuration());
     setLifecycleTestMode(OzoneConfigurationHolder.configuration());
+    LocalS3HealthFilter localHealthFilter = null;
+    if (localReadinessSupplier != null) {
+      localHealthEndpointActive = true;
+      localReadinessCheck = localReadinessSupplier;
+      BooleanSupplier trafficGate = localTrafficEnabled != null ? localTrafficEnabled : () -> true;
+      localHealthFilter = new LocalS3HealthFilter(
+          OzoneConfigurationHolder.configuration(), trafficGate, this::isReady);
+    } else {
+      localHealthEndpointActive = false;
+      localReadinessCheck = null;
+    }
     httpServer = new S3GatewayHttpServer(
-        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier);
+        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier, localHealthFilter);
     contentServer = new S3GatewayWebAdminServer(OzoneConfigurationHolder.configuration(), "s3g-web");
     stsServer = new S3STSHttpServer(OzoneConfigurationHolder.configuration(), "s3g-sts");
     metrics = S3GatewayMetrics.create(OzoneConfigurationHolder.configuration());
@@ -249,12 +279,24 @@ public class Gateway extends GenericCli implements Callable<Void> {
     return this.contentServer != null ? this.contentServer.getHttpAddress() : null;
   }
 
+  public boolean isLocalHealthEndpointActive() {
+    return localHealthEndpointActive;
+  }
+
   public boolean isHealthCheckEnabled() {
-    return this.contentServer != null && this.contentServer.isHealthCheckEnabled();
+    return localHealthEndpointActive || (this.contentServer != null && this.contentServer.isHealthCheckEnabled());
+  }
+
+  public boolean isWebAdminReady() {
+    return this.contentServer == null || !this.contentServer.isHealthCheckEnabled() || this.contentServer.isReady();
   }
 
   public boolean isReady() {
-    return this.contentServer != null && this.contentServer.isReady();
+    if (!isWebAdminReady()) {
+      return false;
+    }
+    BooleanSupplier localCheck = localReadinessCheck;
+    return localCheck == null || localCheck.getAsBoolean();
   }
 
 }

@@ -130,6 +130,7 @@ import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTPS_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_BIND_HOST_KEY;
+import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -362,9 +363,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private boolean closed;
 
   private PreparedConfiguration preparedConfiguration;
-  private StorageContainerManager scm;
-  private OzoneManager om;
+  private volatile StorageContainerManager scm;
+  private volatile OzoneManager om;
   private Gateway s3Gateway;
+  private volatile boolean localS3TrafficReady;
+  private volatile boolean localS3Ready;
   private ReconServer reconServer;
   private final List<HddsDatanodeService> datanodes = new ArrayList<>();
   private boolean previousMetricsMiniClusterMode;
@@ -423,10 +426,12 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         startRecon(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       }
       if (config.isS3gEnabled()) {
+        localS3TrafficReady = true;
         startS3Gateway(prepared.getConfiguration(),
             remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
         waitForS3GatewayReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
         provisionInitialBuckets(startupStartNanos, startupTimeout);
+        localS3Ready = true;
       }
     } catch (Exception ex) {
       // Roll back without latching closed: the caller's close() still owns the
@@ -513,6 +518,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (s3Gateway == null || !s3Gateway.isHealthCheckEnabled()) {
       return "";
     }
+    if (s3Gateway.isLocalHealthEndpointActive()) {
+      int s3Port = getS3gPort();
+      return s3Port > 0 ? "http://" + address(getDisplayHost(), s3Port) + "/-/ready" : "";
+    }
     InetSocketAddress webAdminAddress = s3Gateway.getWebAdminHttpAddress();
     if (webAdminAddress == null || webAdminAddress.getPort() <= 0) {
       return "";
@@ -523,6 +532,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   /** Returns the bound S3 Gateway HTTP address, or null when the S3 Gateway is not running. */
   InetSocketAddress getS3gBoundAddress() {
     return s3Gateway != null ? s3Gateway.getHttpAddress() : null;
+  }
+
+  /** Returns the bound S3 Gateway webadmin HTTP address, or null when webadmin is disabled or stopped. */
+  InetSocketAddress getS3WebAdminBoundAddress() {
+    return s3Gateway != null ? s3Gateway.getWebAdminHttpAddress() : null;
   }
 
   @Override
@@ -591,6 +605,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void stopServices() {
+    localS3Ready = false;
+    localS3TrafficReady = false;
     try {
       // Logged rather than closeQuietly: stopServices() is also the start() rollback, where a silent
       // failure hides leaked threads and ports.
@@ -986,6 +1002,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
     // getS3gPort() reads the port back off this listener.
     setLocalOverride(conf, OZONE_S3G_HTTP_ENABLED_KEY, true);
+    // Local S3 exposes headless single-port readiness on the S3 listener, so s3g-web is disabled by default.
+    conf.setIfUnset(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, "false");
     // S3StorageType maps an explicit STANDARD to RATIS/THREE regardless of the local STAND_ALONE/ONE replication.
     setLocalOverride(conf, OZONE_S3G_STANDARD_STORAGE_CLASS_USE_CLIENT_DEFAULT_KEY, true);
     conf.setIfUnset(S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY, LOCAL_S3G_HEALTH_CHECK_PROBE_INTERVAL_DEFAULT);
@@ -1253,10 +1271,14 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     // in-memory local SigV4 verifier without touching OzoneConfiguration.
     gateway.getCmd().parseArgs();
     executeWithinStartupTimeout("S3 Gateway", () -> {
-      gateway.startEmbeddedForLocal(conf, localVerifier);
+      gateway.startEmbeddedForLocal(conf, localVerifier, () -> localS3TrafficReady, this::isLocalS3ClusterReady);
       return null;
     }, gateway::stop, timeout, totalTimeout);
     s3Gateway = gateway;
+  }
+
+  private boolean isLocalS3ClusterReady() {
+    return localS3Ready && clusterReadinessBlocker(false) == null;
   }
 
   static void configureLocalWeldThreadPool() {
@@ -1398,11 +1420,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void waitForS3GatewayReadiness(Duration timeout, Duration totalTimeout) throws Exception {
-    if (s3Gateway == null || !s3Gateway.isHealthCheckEnabled()) {
+    if (s3Gateway == null || s3Gateway.isWebAdminReady()) {
       return;
     }
     waitForReadiness(
-        () -> s3Gateway.isReady() ? null : "S3 Gateway readiness probe has not succeeded yet",
+        () -> s3Gateway.isWebAdminReady() ? null : "S3 Gateway readiness probe has not succeeded yet",
         "S3 Gateway", timeout, totalTimeout);
   }
 
@@ -1484,21 +1506,23 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private String clusterReadinessBlocker(boolean includeSafeModeDetails) {
-    if (!scm.checkLeader()) {
+    StorageContainerManager currentScm = scm;
+    OzoneManager currentOm = om;
+    if (currentScm == null || !currentScm.checkLeader()) {
       return "SCM has no Ratis leader yet";
     }
-    if (!om.isLeaderReady()) {
+    if (currentOm == null || !currentOm.isLeaderReady()) {
       return "OM is not leader-ready yet";
     }
-    int registered = scm.getScmNodeManager().getAllNodeCount();
+    int registered = currentScm.getScmNodeManager().getAllNodeCount();
     if (registered < config.getDatanodes()) {
       return "only " + registered + " of " + config.getDatanodes()
           + " datanodes have registered with SCM";
     }
     // SCM refuses block allocation until both SafeModeManager and SCMContext leave safe mode.
-    if (scm.isInSafeMode() || scm.getScmContext().isInSafeMode()) {
+    if (currentScm.isInSafeMode() || currentScm.getScmContext().isInSafeMode()) {
       return includeSafeModeDetails
-          ? "SCM is still in safe mode (" + formatSafeModeRuleBlocker(scm.getRuleStatus()) + ")"
+          ? "SCM is still in safe mode (" + formatSafeModeRuleBlocker(currentScm.getRuleStatus()) + ")"
           : "SCM is still in safe mode";
     }
     return null;
