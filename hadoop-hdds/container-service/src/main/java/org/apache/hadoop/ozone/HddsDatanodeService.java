@@ -348,16 +348,20 @@ public class HddsDatanodeService extends GenericCli implements Callable<Void>, S
         httpServer.start();
         HttpConfig.Policy policy = HttpConfig.getHttpPolicy(conf);
 
-        if (policy.isHttpEnabled()) {
+        if (policy.isHttpEnabled() && httpServer.getHttpAddress() != null) {
           int httpPort = httpServer.getHttpAddress().getPort();
           datanodeDetails.setPort(DatanodeDetails.newPort(HTTP, httpPort));
           serviceRuntimeInfo.setHttpPort(String.valueOf(httpPort));
+        } else {
+          datanodeDetails.removePort(HTTP);
         }
 
-        if (policy.isHttpsEnabled()) {
+        if (policy.isHttpsEnabled() && httpServer.getHttpsAddress() != null) {
           int httpsPort = httpServer.getHttpsAddress().getPort();
           datanodeDetails.setPort(DatanodeDetails.newPort(HTTPS, httpsPort));
           serviceRuntimeInfo.setHttpsPort(String.valueOf(httpsPort));
+        } else {
+          datanodeDetails.removePort(HTTPS);
         }
 
       } catch (Exception ex) {

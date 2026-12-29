@@ -20,6 +20,7 @@ package org.apache.hadoop.ozone.local;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HANDLER_COUNT_KEY;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_HEARTBEAT_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_INITIAL_HEARTBEAT_INTERVAL;
@@ -43,6 +44,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE;
@@ -59,6 +61,7 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_GRPC_PORT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_BIND_HOST_KEY;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_RATIS_MINIMUM_TIMEOUT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_S3_GPRC_SERVER_ENABLED;
@@ -381,6 +384,9 @@ class TestLocalOzoneCluster {
     assertEquals(2, conf.getInt(HDDS_DATANODE_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(HDDS_DATANODE_READ_THREADPOOL_KEY, 0));
     assertFalse(conf.getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, true));
+    assertFalse(conf.getBoolean(OZONE_SCM_HTTP_ENABLED_KEY, true));
+    assertFalse(conf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, true));
+    assertFalse(conf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, true));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, 0));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, 0));
     assertEquals(LocalOzoneCluster.LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT,
@@ -392,11 +398,57 @@ class TestLocalOzoneCluster {
     userSeed.set(OZONE_OM_HANDLER_COUNT_KEY, "16", "test-ozone-site.xml");
     // Keep default Hadoop RPC transport so setIfUnset is exercised on OZONE_OM_S3_GPRC_SERVER_ENABLED.
     userSeed.set(OZONE_OM_S3_GPRC_SERVER_ENABLED, "true", "test-ozone-site.xml");
+    userSeed.set(OZONE_SCM_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
+    userSeed.set(OZONE_OM_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
+    userSeed.set(HDDS_DATANODE_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
 
     OzoneConfiguration userConf = prepared(userSeed);
 
     assertEquals(16, userConf.getInt(OZONE_OM_HANDLER_COUNT_KEY, 0));
     assertTrue(userConf.getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, false));
+    assertTrue(userConf.getBoolean(OZONE_SCM_HTTP_ENABLED_KEY, false));
+    assertTrue(userConf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, false));
+    assertTrue(userConf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
+  }
+
+  @Test
+  void prepareConfigurationKeepsServiceHttpServersEnabledWhenReconIsEnabled() throws Exception {
+    Path dataDir = tempDir.resolve("recon-http-enabled");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setReconEnabled(true)
+        .build();
+
+    LocalOzoneCluster.PreparedConfiguration prepared = prepare(config);
+    OzoneConfiguration conf = prepared.getConfiguration();
+
+    assertTrue(conf.getBoolean(OZONE_SCM_HTTP_ENABLED_KEY, false));
+    assertTrue(conf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, false));
+    assertTrue(conf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
+    assertTrue(prepared.getDatanodeConfigurations().get(0).getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      OZONE_SCM_HTTP_ENABLED_KEY,
+      OZONE_OM_HTTP_ENABLED_KEY,
+      HDDS_DATANODE_HTTP_ENABLED_KEY
+  })
+  void prepareConfigurationRejectsDisabledServiceHttpWhenReconIsEnabledBeforeFormat(String key) throws Exception {
+    Path dataDir = tempDir.resolve("recon-http-conflict-" + key);
+    Path marker = writeMarker(dataDir, "keep me");
+    OzoneConfiguration seed = new OzoneConfiguration();
+    seed.set(key, "false", "test-ozone-site.xml");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setReconEnabled(true)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+
+    IOException error = assertPrepareFails(config, seed);
+
+    assertMessageContains(error, key);
+    assertMessageContains(error, "test-ozone-site.xml");
+    assertTrue(Files.exists(marker),
+        "format ALWAYS must not delete existing data when Recon requires service HTTP");
   }
 
   @Test

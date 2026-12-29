@@ -71,9 +71,11 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
 
   S3GatewayWebAdminServer(MutableConfigurationSource conf, String name) throws IOException {
     super(conf, name);
-    if (isEnabled()) {
-      WeldCdiIntegration.enable(getWebAppContext());
+    if (!isEnabled()) {
+      readinessProbe = null;
+      return;
     }
+    WeldCdiIntegration.enable(getWebAppContext());
     addServlet("icon", "/favicon.ico", IconServlet.class);
     S3GatewayHealthCheckConfig healthConfig =
         conf.getObject(S3GatewayHealthCheckConfig.class);
@@ -91,6 +93,14 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
       readinessProbe = null;
     }
     addSecretAuthentication(conf);
+  }
+
+  boolean isHealthCheckEnabled() {
+    return readinessProbe != null;
+  }
+
+  boolean isReady() {
+    return readinessProbe == null || readinessProbe.isReady();
   }
 
   @Override

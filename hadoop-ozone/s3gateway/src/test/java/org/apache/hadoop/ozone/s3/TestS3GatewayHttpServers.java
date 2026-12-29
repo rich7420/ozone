@@ -121,6 +121,18 @@ class TestS3GatewayHttpServers {
   }
 
   @Test
+  void disabledWebAdminServerIsCreatedWithoutFailure() throws Exception {
+    OzoneConfiguration conf = newConf();
+    conf.setBoolean(S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false);
+
+    try (S3GatewayWebAdminServer server = new S3GatewayWebAdminServer(conf, "s3g-web")) {
+      server.start();
+      assertNull(server.getHttpAddress());
+      assertFalse(server.isHealthCheckEnabled());
+    }
+  }
+
+  @Test
   void disabledStsServerIgnoresInvalidMinDurationConfig() {
     final OzoneConfiguration conf = newConf();
     conf.setInt(OZONE_S3G_STS_TEST_MIN_DURATION_SECONDS_KEY, 0);

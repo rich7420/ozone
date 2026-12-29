@@ -24,6 +24,7 @@ import static org.apache.hadoop.ozone.ClientVersion.VERSION_HANDLES_UNKNOWN_DN_P
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.common.collect.ImmutableSet;
@@ -123,6 +124,28 @@ public class TestDatanodeDetails {
         .addPort(DatanodeDetails.newPort(Name.RATIS_DATASTREAM, 9860))
         .build();
     assertTrue(base.portsChanged(extraPort));
+  }
+
+  @Test
+  void removePortClearsExistingPortAndDetectsChange() {
+    DatanodeID id = DatanodeID.randomID();
+    DatanodeDetails withHttp = DatanodeDetails.newBuilder()
+        .setID(id)
+        .addPort(DatanodeDetails.newStandalonePort(9858))
+        .addPort(DatanodeDetails.newPort(Name.HTTP, 9882))
+        .build();
+    DatanodeDetails copy = DatanodeDetails.newBuilder()
+        .setID(id)
+        .addPort(DatanodeDetails.newStandalonePort(9858))
+        .addPort(DatanodeDetails.newPort(Name.HTTP, 9882))
+        .build();
+
+    assertEquals(9882, withHttp.getPort(Name.HTTP).getValue());
+    withHttp.removePort(Name.HTTP);
+    withHttp.removePort(Name.HTTPS);
+
+    assertNull(withHttp.getPort(Name.HTTP));
+    assertTrue(withHttp.portsChanged(copy));
   }
 
   public static void assertPorts(HddsProtos.DatanodeDetailsProto dn,

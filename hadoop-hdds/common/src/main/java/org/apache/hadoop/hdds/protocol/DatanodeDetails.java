@@ -256,6 +256,10 @@ public class DatanodeDetails extends NodeImpl implements Comparable<DatanodeDeta
     setPort(new Port(name, port));
   }
 
+  public synchronized void removePort(Name name) {
+    ports.remove(name);
+  }
+
   public void setRatisPort(int port) {
     setPort(Name.RATIS, port);
   }

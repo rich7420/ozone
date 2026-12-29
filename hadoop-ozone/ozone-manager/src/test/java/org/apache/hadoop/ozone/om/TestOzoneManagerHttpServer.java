@@ -18,6 +18,7 @@
 package org.apache.hadoop.ozone.om;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -127,6 +128,17 @@ public class TestOzoneManagerHttpServer {
       String expectedJettyDirLocation =
           ozoneMetadataDirectory.getAbsolutePath() + BaseHttpServer.SERVER_DIR;
       assertEquals(expectedJettyDirLocation, server.getJettyBaseTmpDir());
+    }
+  }
+
+  @Test
+  public void testDisabledHttpServerDoesNotStart() throws Exception {
+    OzoneConfiguration disabledConf = new OzoneConfiguration(conf);
+    disabledConf.setBoolean(OMConfigKeys.OZONE_OM_HTTP_ENABLED_KEY, false);
+    try (OzoneManagerHttpServer server = new OzoneManagerHttpServer(disabledConf, null)) {
+      server.start();
+      assertNull(server.getHttpAddress());
+      assertNull(server.getHttpsAddress());
     }
   }
 

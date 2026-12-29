@@ -17,6 +17,7 @@
 
 package org.apache.hadoop.hdds.scm;
 
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -34,6 +35,7 @@ import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.security.ssl.KeyStoreTestUtil;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -105,6 +107,17 @@ public class TestStorageContainerManagerHttpServer {
       if (server != null) {
         server.stop();
       }
+    }
+  }
+
+  @Test
+  public void testDisabledHttpServerDoesNotStart() throws Exception {
+    OzoneConfiguration disabledConf = new OzoneConfiguration(conf);
+    disabledConf.setBoolean(ScmConfigKeys.OZONE_SCM_HTTP_ENABLED_KEY, false);
+    try (StorageContainerManagerHttpServer server = new StorageContainerManagerHttpServer(disabledConf, null)) {
+      server.start();
+      assertNull(server.getHttpAddress());
+      assertNull(server.getHttpsAddress());
     }
   }
 

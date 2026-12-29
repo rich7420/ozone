@@ -22,6 +22,7 @@ import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HO
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HTTP_BIND_HOST_KEY;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_HEARTBEAT_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_INITIAL_HEARTBEAT_INTERVAL;
@@ -63,6 +64,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTPS_ADDRESS_K
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTPS_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_BIND_HOST_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_RATIS_PORT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_SECURITY_SERVICE_ADDRESS_KEY;
@@ -97,6 +99,7 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTPS_ADDRESS_KEY
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTPS_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_BIND_HOST_KEY;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_RATIS_MINIMUM_TIMEOUT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_RATIS_PORT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_RATIS_SNAPSHOT_DIR;
@@ -610,7 +613,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.setFromObject(scmClientConfig);
   }
 
-  private static void configureLocalFootprintDefaults(OzoneConfiguration conf) {
+  private void configureLocalFootprintDefaults(OzoneConfiguration conf) throws IOException {
     // Shipped RPC servers pre-allocate 460+ handler/reader threads for separate daemons; size them for one JVM.
     conf.setIfUnset(OZONE_OM_HANDLER_COUNT_KEY, LOCAL_OM_HANDLER_COUNT_DEFAULT);
     conf.setIfUnset(OZONE_OM_READ_THREADPOOL_KEY, LOCAL_RPC_READ_THREADPOOL_DEFAULT);
@@ -624,6 +627,16 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.setIfUnset(HDDS_DATANODE_READ_THREADPOOL_KEY, LOCAL_RPC_READ_THREADPOOL_DEFAULT);
     if (usesHadoopRpcOmTransport(conf)) {
       conf.setIfUnset(OZONE_OM_S3_GPRC_SERVER_ENABLED, "false");
+    }
+    if (config.isReconEnabled()) {
+      // Recon pulls OM/SCM checkpoints and scrapes datanode /jmx over HTTP.
+      setLocalOverride(conf, OZONE_SCM_HTTP_ENABLED_KEY, true);
+      setLocalOverride(conf, OZONE_OM_HTTP_ENABLED_KEY, true);
+      setLocalOverride(conf, HDDS_DATANODE_HTTP_ENABLED_KEY, true);
+    } else {
+      conf.setIfUnset(OZONE_SCM_HTTP_ENABLED_KEY, "false");
+      conf.setIfUnset(OZONE_OM_HTTP_ENABLED_KEY, "false");
+      conf.setIfUnset(HDDS_DATANODE_HTTP_ENABLED_KEY, "false");
     }
     conf.setIfUnset(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT);
     conf.setIfUnset(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT);

@@ -34,9 +34,11 @@ public class StorageContainerManagerHttpServer extends BaseHttpServer {
                                            StorageContainerManager scm)
       throws IOException {
     super(conf, "scm", scm == null ? null : scm.getScmId());
-    addServlet("dbCheckpoint", OZONE_DB_CHECKPOINT_HTTP_ENDPOINT,
-        SCMDBCheckpointServlet.class);
-    getWebAppContext().setAttribute(OzoneConsts.SCM_CONTEXT_ATTRIBUTE, scm);
+    if (isEnabled()) {
+      addServlet("dbCheckpoint", OZONE_DB_CHECKPOINT_HTTP_ENDPOINT,
+          SCMDBCheckpointServlet.class);
+      getWebAppContext().setAttribute(OzoneConsts.SCM_CONTEXT_ATTRIBUTE, scm);
+    }
   }
 
   @Override protected String getHttpAddressKey() {
