@@ -19,6 +19,8 @@ package org.apache.hadoop.ozone.local;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HANDLER_COUNT_KEY;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_HEARTBEAT_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_INITIAL_HEARTBEAT_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_MIN_DATANODE;
@@ -28,15 +30,22 @@ import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_WAIT_TIME_AFTER_SAF
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_TASK_SAFEMODE_WAIT_THRESHOLD;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_CONTAINER_RATIS_ENABLED_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_DATANODE_DIR_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_BLOCK_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_HTTP_POLICY_KEY;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_DIRS;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION_TYPE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE;
@@ -45,8 +54,12 @@ import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConf
 import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_GRPC_PORT_KEY;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_RATIS_MINIMUM_TIMEOUT_KEY;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_READ_THREADPOOL_KEY;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_S3_GPRC_SERVER_ENABLED;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_TRANSPORT_CLASS;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY;
 import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_HTTP_ENABLED_KEY;
@@ -291,6 +304,46 @@ class TestLocalOzoneCluster {
     assertFalse(ran.get());
     assertEquals(Duration.ZERO, LocalOzoneCluster.remainingTimeout(
         System.nanoTime() - TimeUnit.SECONDS.toNanos(10), Duration.ofSeconds(1)));
+  }
+
+  @Test
+  void prepareConfigurationAppliesFootprintDefaultsAndPreservesUserOverrides() throws Exception {
+    OzoneConfiguration conf = prepared(new OzoneConfiguration());
+
+    assertEquals(8, conf.getInt(OZONE_OM_HANDLER_COUNT_KEY, 0));
+    assertEquals(1, conf.getInt(OZONE_OM_READ_THREADPOOL_KEY, 0));
+    assertEquals(4, conf.getInt(OZONE_SCM_CLIENT_HANDLER_COUNT_KEY, 0));
+    assertEquals(4, conf.getInt(OZONE_SCM_BLOCK_HANDLER_COUNT_KEY, 0));
+    assertEquals(4, conf.getInt(OZONE_SCM_DATANODE_HANDLER_COUNT_KEY, 0));
+    assertEquals(2, conf.getInt(HDDS_DATANODE_HANDLER_COUNT_KEY, 0));
+    assertEquals(1, conf.getInt(HDDS_DATANODE_READ_THREADPOOL_KEY, 0));
+    assertFalse(conf.getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, true));
+    assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, 0));
+    assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, 0));
+    assertEquals(LocalOzoneCluster.LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT,
+        conf.get(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE));
+    assertEquals(LocalOzoneCluster.LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT,
+        conf.get(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE));
+
+    OzoneConfiguration userSeed = new OzoneConfiguration();
+    userSeed.set(OZONE_OM_HANDLER_COUNT_KEY, "16", "test-ozone-site.xml");
+    userSeed.set(OZONE_OM_S3_GPRC_SERVER_ENABLED, "true", "test-ozone-site.xml");
+    userSeed.set(OZONE_OM_TRANSPORT_CLASS,
+        "org.apache.hadoop.ozone.om.protocolPB.GrpcOmTransportFactory", "test-ozone-site.xml");
+
+    OzoneConfiguration userConf = prepared(userSeed);
+
+    assertEquals(16, userConf.getInt(OZONE_OM_HANDLER_COUNT_KEY, 0));
+    assertTrue(userConf.getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, false));
+  }
+
+  @Test
+  void prepareConfigurationKeepsOmGrpcEnabledForGrpcTransport() throws Exception {
+    OzoneConfiguration seed = new OzoneConfiguration();
+    seed.set(OZONE_OM_TRANSPORT_CLASS,
+        "org.apache.hadoop.ozone.om.protocolPB.GrpcOmTransportFactory", "test-ozone-site.xml");
+
+    assertTrue(prepared(seed).getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, false));
   }
 
   @Test
