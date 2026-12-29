@@ -128,6 +128,7 @@ import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
@@ -162,6 +163,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
@@ -380,7 +382,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
     acquireDataDirLock();
     PersistedPortState persistedPorts = loadPersistedPortState();
-    PortAllocator portAllocator = new PortAllocator(persistedPorts.ports());
+    PortAllocator portAllocator = new PortAllocator(
+        excludedDynamicPorts(persistedPorts), config.getBindHost());
     int scmPort = configureScm(conf, persistedPorts, portAllocator);
     int omPort = configureOm(conf, persistedPorts, portAllocator);
     int s3gPort = configureS3Gateway(conf, persistedPorts, portAllocator);
@@ -1633,20 +1636,49 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
+  private Set<Integer> excludedDynamicPorts(PersistedPortState persistedPorts) throws IOException {
+    Set<Integer> excluded = new HashSet<>(persistedPorts.ports());
+    addIfPositive(excluded, config.getScmPort());
+    addIfPositive(excluded, config.getOmPort());
+    if (config.isS3gEnabled()) {
+      addIfPositive(excluded, config.getS3gPort());
+    }
+    if (config.isReconEnabled()) {
+      addIfPositive(excluded, config.getReconPort());
+    }
+    return excluded;
+  }
+
+  private static void addIfPositive(Set<Integer> ports, int port) {
+    if (port > 0) {
+      ports.add(port);
+    }
+  }
+
   /**
    * Allocates distinct local ports for the configuration being prepared.
    */
   static final class PortAllocator {
+    // Non-ephemeral range outside macOS/Windows (49152-65535) and Linux (32768-60999) outbound port ranges.
+    static final int DYNAMIC_PORT_MIN = 20_000;
+    static final int DYNAMIC_PORT_MAX = 32_000;
+    private static final int DYNAMIC_PORT_PROBES = 64;
+    private static final int FALLBACK_EPHEMERAL_PROBES = 32;
+
     private final Set<Integer> reserved = new HashSet<>();
-    private final Set<Integer> persisted;
+    private final Set<Integer> excluded;
     private final CheckedSupplier<Integer, IOException> freePorts;
 
-    PortAllocator(Set<Integer> persisted) {
-      this(persisted, PortAllocator::nextFreePort);
+    PortAllocator(Set<Integer> excluded) {
+      this(excluded, LocalOzoneClusterConfig.DEFAULT_HOST);
     }
 
-    PortAllocator(Set<Integer> persisted, CheckedSupplier<Integer, IOException> freePorts) {
-      this.persisted = persisted;
+    PortAllocator(Set<Integer> excluded, String bindHost) {
+      this(excluded, () -> nextFreePort(probeAddresses(bindHost)));
+    }
+
+    PortAllocator(Set<Integer> excluded, CheckedSupplier<Integer, IOException> freePorts) {
+      this.excluded = excluded;
       this.freePorts = freePorts;
     }
 
@@ -1657,8 +1689,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
       while (true) {
         int candidate = freePorts.get();
-        // A persisted port is free while the cluster is down, but its key may reserve it later in this run.
-        if (!persisted.contains(candidate) && reserved.add(candidate)) {
+        // A persisted or explicitly configured port may be reserved later in this run.
+        if (!excluded.contains(candidate) && reserved.add(candidate)) {
           return candidate;
         }
       }
@@ -1675,11 +1707,58 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       return port;
     }
 
-    private static int nextFreePort() throws IOException {
-      try (ServerSocket socket = new ServerSocket(0)) {
-        socket.setReuseAddress(false);
-        return socket.getLocalPort();
+    private static InetAddress[] probeAddresses(String bindHost) throws IOException {
+      InetAddress loopbackV4 = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+      InetAddress wildcardV4 = InetAddress.getByAddress(new byte[] {0, 0, 0, 0});
+      if (bindHost == null || bindHost.isEmpty()
+          || LocalOzoneClusterConfig.DEFAULT_HOST.equals(bindHost)
+          || LocalOzoneClusterConfig.WILDCARD_HOST.equals(bindHost)
+          || "localhost".equalsIgnoreCase(bindHost)) {
+        return new InetAddress[] {loopbackV4, wildcardV4};
       }
+      InetAddress explicit = InetAddress.getByName(bindHost);
+      return new InetAddress[] {explicit, loopbackV4, wildcardV4};
+    }
+
+    static boolean isPortBindable(int port, InetAddress... addresses) {
+      for (InetAddress address : addresses) {
+        try (ServerSocket socket = new ServerSocket()) {
+          // Disable SO_REUSEADDR before bind so occupied loopback/wildcard listeners fail on BSD/macOS.
+          socket.setReuseAddress(false);
+          socket.bind(new InetSocketAddress(address, port), 1);
+        } catch (IOException ex) {
+          return false;
+        }
+      }
+      try (ServerSocket socket = new ServerSocket()) {
+        socket.setReuseAddress(false);
+        socket.bind(new InetSocketAddress(port), 1);
+      } catch (IOException ex) {
+        return false;
+      }
+      return true;
+    }
+
+    private static int nextFreePort(InetAddress... probeAddresses) throws IOException {
+      for (int attempt = 0; attempt < DYNAMIC_PORT_PROBES; attempt++) {
+        int candidate = ThreadLocalRandom.current().nextInt(DYNAMIC_PORT_MIN, DYNAMIC_PORT_MAX);
+        if (isPortBindable(candidate, probeAddresses)) {
+          return candidate;
+        }
+      }
+      InetAddress loopbackV4 = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+      for (int attempt = 0; attempt < FALLBACK_EPHEMERAL_PROBES; attempt++) {
+        int candidate;
+        try (ServerSocket socket = new ServerSocket()) {
+          socket.setReuseAddress(false);
+          socket.bind(new InetSocketAddress(loopbackV4, 0), 1);
+          candidate = socket.getLocalPort();
+        }
+        if (isPortBindable(candidate, probeAddresses)) {
+          return candidate;
+        }
+      }
+      throw new IOException("Unable to allocate a free local port.");
     }
   }
 

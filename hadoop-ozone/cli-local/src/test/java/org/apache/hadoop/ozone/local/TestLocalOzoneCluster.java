@@ -83,6 +83,9 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -93,8 +96,11 @@ import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Properties;
+import java.util.Set;
+import java.util.SplittableRandom;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -109,6 +115,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests for {@link LocalOzoneCluster}.
@@ -768,6 +775,124 @@ class TestLocalOzoneCluster {
 
     assertEquals(40001, allocator.reserve(0));
     assertEquals(40000, allocator.reserve(40000));
+  }
+
+  @Test
+  void isPortBindableRejectsOccupiedLoopbackPort() throws Exception {
+    InetAddress loopbackV4 = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+    InetAddress wildcardV4 = InetAddress.getByAddress(new byte[] {0, 0, 0, 0});
+    try (ServerSocket occupied = new ServerSocket()) {
+      occupied.bind(new InetSocketAddress(loopbackV4, 0));
+      int port = occupied.getLocalPort();
+      assertFalse(LocalOzoneCluster.PortAllocator.isPortBindable(port, loopbackV4, wildcardV4),
+          "Occupied loopback port " + port + " must not be reported as bindable");
+    }
+  }
+
+  @Test
+  void dynamicPortsStayDistinctFromExplicitPorts() throws Exception {
+    LocalOzoneCluster.PortAllocator allocator = new LocalOzoneCluster.PortAllocator(Collections.emptySet());
+    Set<Integer> allocated = new HashSet<>();
+    for (int i = 0; i < 8; i++) {
+      int port = allocator.reserve(0);
+      assertTrue(port >= 1 && port <= 65_535, "port out of range: " + port);
+      assertTrue(allocated.add(port), "duplicate dynamic port: " + port);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13L, 14L, 15L})
+  void portAllocatorPropertyFuzzNeverCollides(long seed) throws Exception {
+    SplittableRandom rng = new SplittableRandom(seed);
+    for (int trial = 0; trial < 200; trial++) {
+      int explicitCount = rng.nextInt(1, 5);
+      Set<Integer> excluded = new HashSet<>();
+      int[] explicitPorts = new int[explicitCount];
+      for (int i = 0; i < explicitCount; i++) {
+        int port;
+        do {
+          port = 20_000 + rng.nextInt(500);
+        } while (!excluded.add(port));
+        explicitPorts[i] = port;
+      }
+      int dynamicCount = rng.nextInt(5, 25);
+      AtomicInteger cursor = new AtomicInteger(20_000);
+      LocalOzoneCluster.PortAllocator allocator =
+          new LocalOzoneCluster.PortAllocator(excluded, () -> cursor.getAndIncrement());
+
+      Set<Integer> seen = new HashSet<>();
+      for (int i = 0; i < dynamicCount; i++) {
+        int p = allocator.reserve(0);
+        assertFalse(excluded.contains(p), "seed=" + seed + " trial=" + trial + " picked excluded port " + p);
+        assertTrue(seen.add(p), "seed=" + seed + " trial=" + trial + " duplicate dynamic port " + p);
+      }
+      for (int explicit : explicitPorts) {
+        int p = allocator.reserve(explicit);
+        assertEquals(explicit, p, "seed=" + seed + " trial=" + trial);
+        assertTrue(seen.add(p), "seed=" + seed + " trial=" + trial + " explicit collided with dynamic " + p);
+      }
+      int dup = explicitPorts[0];
+      assertThrows(IOException.class, () -> allocator.reserve(dup),
+          "seed=" + seed + " trial=" + trial + " duplicate explicit port must fail");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13L, 14L, 15L})
+  void diskSpaceValidationPropertyFuzzHandlesBoundaryAndOverflow(long seed) throws Exception {
+    SplittableRandom rng = new SplittableRandom(seed);
+    Path dir = tempDir.resolve("fuzz-space-" + seed);
+    for (int trial = 0; trial < 300; trial++) {
+      long containerMiB = 1L << rng.nextInt(0, 12); // 1 MiB .. 2 GiB
+      long minFreeMiB = rng.nextBoolean() ? 0L : (1L << rng.nextInt(0, 11));
+      OzoneConfiguration conf = new OzoneConfiguration();
+      conf.set(OZONE_SCM_CONTAINER_SIZE, containerMiB + "MB");
+      conf.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE, minFreeMiB + "MB");
+      conf.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT, "0");
+      conf.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT, "0");
+
+      long required = (containerMiB + minFreeMiB) * 1024L * 1024L;
+      long totalSpace = rng.nextBoolean() ? Long.MAX_VALUE : Math.max(1L, required + 1024L * 1024L * 1024L);
+      long delta = rng.nextInt(-2, 3); // test -2, -1, 0, +1, +2 bytes around exact threshold
+      long usableSpace = Math.max(0L, required + delta);
+      boolean initialized = rng.nextBoolean();
+
+      if (usableSpace <= required && !initialized) {
+        assertThrows(IOException.class,
+            () -> LocalOzoneCluster.validateAvailableDiskSpace(dir, conf, totalSpace, usableSpace, false),
+            "seed=" + seed + " trial=" + trial + " usable=" + usableSpace + " req=" + required);
+      } else {
+        LocalOzoneCluster.validateAvailableDiskSpace(dir, conf, totalSpace, usableSpace, initialized);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13L, 14L, 15L})
+  void startupBudgetPropertyFuzzNeverOverflowsOrGoesNegative(long seed) throws Exception {
+    SplittableRandom rng = new SplittableRandom(seed);
+    long now = System.nanoTime();
+    for (int trial = 0; trial < 150; trial++) {
+      Duration total;
+      int kind = rng.nextInt(5);
+      if (kind == 0) {
+        total = Duration.ofDays(1_000_000L + rng.nextInt(1_000_000));
+      } else if (kind == 1) {
+        total = Duration.ZERO;
+      } else if (kind == 2) {
+        total = Duration.ofMillis(rng.nextInt(1, 5000));
+      } else if (kind == 3) {
+        total = Duration.ofNanos(rng.nextLong(1L, 1_000_000_000L));
+      } else {
+        total = Duration.ofSeconds(rng.nextLong(1L, 3600L));
+      }
+      long startOffset = rng.nextLong(-1_000_000L, 1_000_000_000L);
+      Duration remaining = LocalOzoneCluster.remainingTimeout(now - startOffset, total);
+      assertFalse(remaining.isNegative(), "seed=" + seed + " trial=" + trial + " remaining=" + remaining);
+      assertTrue(remaining.compareTo(total) <= 0, "seed=" + seed + " trial=" + trial);
+    }
+    // Huge duration must not overflow waitForReadiness when already ready.
+    LocalOzoneCluster.waitForReadiness(() -> null, "fuzz-cluster", Duration.ofDays(100_000_000L));
   }
 
   /**
