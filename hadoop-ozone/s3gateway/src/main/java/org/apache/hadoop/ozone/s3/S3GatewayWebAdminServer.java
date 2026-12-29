@@ -37,6 +37,7 @@ import static org.apache.hadoop.security.authentication.server.AuthenticationFil
 
 import com.google.common.base.Strings;
 import java.io.IOException;
+import java.util.EventListener;
 import java.util.HashMap;
 import java.util.Map;
 import javax.servlet.http.HttpServlet;
@@ -53,6 +54,7 @@ import org.apache.hadoop.security.authentication.server.AuthenticationFilter;
 import org.eclipse.jetty.ee8.servlet.FilterHolder;
 import org.eclipse.jetty.ee8.servlet.FilterMapping;
 import org.eclipse.jetty.ee8.servlet.ServletHandler;
+import org.eclipse.jetty.ee8.servlet.ServletHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -67,6 +69,15 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
   static final String READINESS_PROBE_ATTRIBUTE =
       "ozone.s3g.readiness.probe";
 
+  private static final String JERSEY_SERVLET_CONTAINER_CLASS =
+      "org.glassfish.jersey.servlet.ServletContainer";
+  private static final String SECRET_APPLICATION_CLASS =
+      "org.apache.hadoop.ozone.s3secret.Application";
+  private static final String WELD_SERVLET_LISTENER_CLASS =
+      "org.jboss.weld.environment.servlet.Listener";
+  private static final String DISABLED_SECRET_MESSAGE =
+      "S3 Secret endpoint is disabled.";
+
   private final S3GatewayReadinessProbe readinessProbe;
 
   S3GatewayWebAdminServer(MutableConfigurationSource conf, String name) throws IOException {
@@ -75,7 +86,6 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
       readinessProbe = null;
       return;
     }
-    WeldCdiIntegration.enable(getWebAppContext());
     addServlet("icon", "/favicon.ico", IconServlet.class);
     S3GatewayHealthCheckConfig healthConfig =
         conf.getObject(S3GatewayHealthCheckConfig.class);
@@ -92,7 +102,16 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
     } else {
       readinessProbe = null;
     }
-    addSecretAuthentication(conf);
+    if (conf.getBoolean(OZONE_S3G_SECRET_HTTP_ENABLED_KEY,
+        OZONE_S3G_SECRET_HTTP_ENABLED_KEY_DEFAULT)) {
+      addSecretAuthentication(conf);
+      enableSecretEndpoint(name);
+    } else {
+      // Skip Weld and Jersey initialization when secret management HTTP is disabled
+      // while preserving the existing HTTP contract on /secret/*.
+      WeldCdiIntegration.disableSpiDecorator(getWebAppContext());
+      addServlet("secret", "/secret/*", DisabledSecretServlet.class);
+    }
   }
 
   boolean isHealthCheckEnabled() {
@@ -119,45 +138,60 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
     super.stop();
   }
 
+  private void enableSecretEndpoint(String name) throws IOException {
+    WeldCdiIntegration.enable(getWebAppContext(), name);
+    try {
+      EventListener weldListener = Class.forName(WELD_SERVLET_LISTENER_CLASS)
+          .asSubclass(EventListener.class)
+          .getDeclaredConstructor()
+          .newInstance();
+      getWebAppContext().addEventListener(weldListener);
+    } catch (ReflectiveOperationException ex) {
+      throw new IOException("Failed to register Weld servlet listener for S3 secret endpoint", ex);
+    }
+    ServletHolder secretServlet = new ServletHolder();
+    secretServlet.setName("secret");
+    secretServlet.setClassName(JERSEY_SERVLET_CONTAINER_CLASS);
+    secretServlet.setInitParameter("javax.ws.rs.Application", SECRET_APPLICATION_CLASS);
+    secretServlet.setInitOrder(1);
+    getWebAppContext().addServlet(secretServlet, "/secret/*");
+  }
+
   private void addSecretAuthentication(MutableConfigurationSource conf)
       throws IOException {
+    String authType = conf.get(OZONE_S3G_SECRET_HTTP_AUTH_TYPE_KEY,
+        OZONE_S3G_SECRET_HTTP_AUTH_TYPE_DEFAULT);
 
-    if (conf.getBoolean(OZONE_S3G_SECRET_HTTP_ENABLED_KEY,
-        OZONE_S3G_SECRET_HTTP_ENABLED_KEY_DEFAULT)) {
-      String authType = conf.get(OZONE_S3G_SECRET_HTTP_AUTH_TYPE_KEY,
-          OZONE_S3G_SECRET_HTTP_AUTH_TYPE_DEFAULT);
+    if (UserGroupInformation.isSecurityEnabled()
+        && authType.equals("kerberos")) {
+      ServletHandler handler = getWebAppContext().getServletHandler();
+      Map<String, String> params = new HashMap<>();
 
-      if (UserGroupInformation.isSecurityEnabled()
-          && authType.equals("kerberos")) {
-        ServletHandler handler = getWebAppContext().getServletHandler();
-        Map<String, String> params = new HashMap<>();
-
-        String principalInConf =
-            conf.get(OZONE_S3G_WEB_AUTHENTICATION_KERBEROS_PRINCIPAL);
-        if (!Strings.isNullOrEmpty(principalInConf)) {
-          params.put("kerberos.principal", SecurityUtil.getServerPrincipal(
-              principalInConf, getSpnegoHost()));
-        }
-        String httpKeytab = conf.get(OZONE_S3G_KEYTAB_FILE);
-        if (!Strings.isNullOrEmpty(httpKeytab)) {
-          params.put("kerberos.keytab", httpKeytab);
-        }
-        params.put(AUTH_TYPE, "kerberos");
-
-        FilterHolder holder = ServletElementsFactory.createFilterHolder(
-            "secretAuthentication", AuthenticationFilter.class.getName(),
-            params);
-        FilterMapping filterMapping =
-            ServletElementsFactory.createFilterMapping(
-                "secretAuthentication",
-                new String[]{"/secret/*"});
-
-        handler.addFilter(holder, filterMapping);
-      } else {
-        LOG.error("Secret Endpoint should be secured with Kerberos");
-        throw new IllegalStateException("Secret Endpoint should be secured"
-            + " with Kerberos");
+      String principalInConf =
+          conf.get(OZONE_S3G_WEB_AUTHENTICATION_KERBEROS_PRINCIPAL);
+      if (!Strings.isNullOrEmpty(principalInConf)) {
+        params.put("kerberos.principal", SecurityUtil.getServerPrincipal(
+            principalInConf, getSpnegoHost()));
       }
+      String httpKeytab = conf.get(OZONE_S3G_KEYTAB_FILE);
+      if (!Strings.isNullOrEmpty(httpKeytab)) {
+        params.put("kerberos.keytab", httpKeytab);
+      }
+      params.put(AUTH_TYPE, "kerberos");
+
+      FilterHolder holder = ServletElementsFactory.createFilterHolder(
+          "secretAuthentication", AuthenticationFilter.class.getName(),
+          params);
+      FilterMapping filterMapping =
+          ServletElementsFactory.createFilterMapping(
+              "secretAuthentication",
+              new String[]{"/secret/*"});
+
+      handler.addFilter(holder, filterMapping);
+    } else {
+      LOG.error("Secret Endpoint should be secured with Kerberos");
+      throw new IllegalStateException("Secret Endpoint should be secured"
+          + " with Kerberos");
     }
   }
 
@@ -275,6 +309,48 @@ class S3GatewayWebAdminServer extends BaseHttpServer {
         response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
         response.getWriter().println("NOT READY");
       }
+    }
+  }
+
+  /**
+   * Lightweight fallback registered on {@code /secret/*} when
+   * {@code ozone.s3g.secret.http.enabled=false}, preserving the HTTP responses
+   * of {@code S3SecretManagementEndpoint} and {@code S3SecretEnabledEndpointRequestFilter}
+   * without starting Weld or Jersey.
+   */
+  public static class DisabledSecretServlet extends HttpServlet {
+    private static final long serialVersionUID = 1L;
+
+    @Override
+    protected void service(HttpServletRequest request, HttpServletResponse response)
+        throws IOException {
+      if (!isSupportedSecretPath(request.getPathInfo())) {
+        response.sendError(HttpServletResponse.SC_NOT_FOUND);
+        return;
+      }
+      String method = request.getMethod();
+      if ("PUT".equals(method) || "DELETE".equals(method)) {
+        response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+        response.setContentType("text/plain; charset=utf-8");
+        response.getWriter().print(DISABLED_SECRET_MESSAGE);
+      } else if ("OPTIONS".equals(method)) {
+        response.setHeader("Allow", "PUT, DELETE, OPTIONS");
+        response.setStatus(HttpServletResponse.SC_OK);
+      } else {
+        response.setHeader("Allow", "PUT, DELETE, OPTIONS");
+        response.sendError(HttpServletResponse.SC_METHOD_NOT_ALLOWED);
+      }
+    }
+
+    private static boolean isSupportedSecretPath(String pathInfo) {
+      if (pathInfo == null || pathInfo.isEmpty() || "/".equals(pathInfo)) {
+        return true;
+      }
+      String trimmed = pathInfo.startsWith("/") ? pathInfo.substring(1) : pathInfo;
+      if (trimmed.endsWith("/")) {
+        trimmed = trimmed.substring(0, trimmed.length() - 1);
+      }
+      return !trimmed.isEmpty() && trimmed.indexOf('/') < 0;
     }
   }
 }

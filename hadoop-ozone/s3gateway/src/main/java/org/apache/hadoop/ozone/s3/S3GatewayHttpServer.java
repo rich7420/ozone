@@ -35,7 +35,7 @@ public class S3GatewayHttpServer extends BaseHttpServer {
       throws IOException {
     super(conf, name);
     if (isEnabled()) {
-      WeldCdiIntegration.enable(getWebAppContext());
+      WeldCdiIntegration.enable(getWebAppContext(), name);
     }
   }
 

@@ -17,17 +17,27 @@
 
 package org.apache.hadoop.ozone.s3;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.hadoop.ozone.om.helpers.S3STSUtils.OZONE_S3G_STS_TEST_MIN_DURATION_SECONDS_KEY;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.URI;
 import java.nio.file.Path;
+import javax.enterprise.inject.spi.BeanManager;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
 import org.apache.hadoop.hdds.conf.MutableConfigurationSource;
@@ -200,8 +210,143 @@ class TestS3GatewayHttpServers {
           .getFilter("secretAuthentication");
       assertEquals("HTTP/s3g1.example.com@EXAMPLE.COM",
           secretFilter.getInitParameter(KerberosAuthenticationHandler.PRINCIPAL));
+      assertEquals(CDI_MODE, server.context().getAttribute(CDI_ATTRIBUTE));
+      assertNotNull(server.context().getInitParameter(WeldCdiIntegration.WELD_CONTEXT_ID_KEY));
     } finally {
       UserGroupInformation.reset();
+    }
+  }
+
+  @Test
+  void disabledSecretEndpointSkipsWeldAndPreservesHttpContract() throws Exception {
+    OzoneConfiguration conf = newConf();
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ADDRESS_KEY,
+        PortAllocator.localhostWithFreePort());
+    conf.setBoolean(S3SecretConfigKeys.OZONE_S3G_SECRET_HTTP_ENABLED_KEY, false);
+
+    try (ExposedS3GatewayWebAdminServer server = new ExposedS3GatewayWebAdminServer(conf)) {
+      assertNull(server.context().getAttribute(CDI_ATTRIBUTE));
+      assertNull(server.context().getInitParameter(WeldCdiIntegration.WELD_CONTEXT_ID_KEY));
+      server.start();
+      assertNull(server.context().getServletContext()
+          .getAttribute(WeldCdiIntegration.WELD_BEAN_MANAGER_ATTRIBUTE));
+
+      InetSocketAddress addr = server.getHttpAddress();
+      assertHttpResponse(addr, "GET", "/health/live", 200, "OK");
+      assertHttpResponse(addr, "PUT", "/secret", 400, "S3 Secret endpoint is disabled.");
+      assertHttpResponse(addr, "PUT", "/secret/", 400, "S3 Secret endpoint is disabled.");
+      assertHttpResponse(addr, "PUT", "/secret/alice", 400, "S3 Secret endpoint is disabled.");
+      assertHttpResponse(addr, "DELETE", "/secret", 400, "S3 Secret endpoint is disabled.");
+      assertHttpResponse(addr, "DELETE", "/secret/alice", 400, "S3 Secret endpoint is disabled.");
+      assertHttpResponse(addr, "GET", "/secret", 405, null);
+      assertHttpResponse(addr, "POST", "/secret/alice", 405, null);
+      assertHttpResponse(addr, "PUT", "/secret/a/b", 404, null);
+    }
+  }
+
+  @Test
+  void concurrentWeldContextsAreIsolatedAndSurviveSiblingShutdown() throws Exception {
+    OzoneConfiguration conf = newConf();
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_WEBADMIN_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+    conf.setBoolean(S3STSConfigKeys.OZONE_S3G_STS_HTTP_ENABLED_KEY, true);
+    conf.set(S3STSConfigKeys.OZONE_S3G_STS_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+
+    OzoneConfigurationHolder.resetConfiguration();
+    OzoneConfigurationHolder.setConfiguration(conf);
+    try {
+      // Cycle 1: stop STS first, verify S3G still serves CDI-injected requests, then stop S3G and web admin.
+      ExposedS3GatewayHttpServer s3Server = new ExposedS3GatewayHttpServer(conf);
+      ExposedS3STSHttpServer stsServer = new ExposedS3STSHttpServer(conf);
+      ExposedS3GatewayWebAdminServer webServer = new ExposedS3GatewayWebAdminServer(conf);
+      try {
+        s3Server.start();
+        stsServer.start();
+        webServer.start();
+
+        String s3ContextId = s3Server.context().getInitParameter(WeldCdiIntegration.WELD_CONTEXT_ID_KEY);
+        String stsContextId = stsServer.context().getInitParameter(WeldCdiIntegration.WELD_CONTEXT_ID_KEY);
+        assertNotNull(s3ContextId);
+        assertNotNull(stsContextId);
+        assertNotEquals(s3ContextId, stsContextId);
+
+        BeanManager s3Bm = (BeanManager) s3Server.context().getServletContext()
+            .getAttribute(WeldCdiIntegration.WELD_BEAN_MANAGER_ATTRIBUTE);
+        BeanManager stsBm = (BeanManager) stsServer.context().getServletContext()
+            .getAttribute(WeldCdiIntegration.WELD_BEAN_MANAGER_ATTRIBUTE);
+        assertNotNull(s3Bm);
+        assertNotNull(stsBm);
+        assertNotSame(s3Bm, stsBm);
+
+        // Stop STS first; S3G must continue serving CDI-injected requests cleanly.
+        stsServer.stop();
+        HttpResponse s3Resp = sendRequest(s3Server.getHttpAddress(), "GET", "/");
+        assertEquals(403, s3Resp.status, s3Resp.body);
+        assertTrue(s3Resp.body.contains("<Error>") || s3Resp.body.contains("InvalidRequest"), s3Resp.body);
+      } finally {
+        s3Server.close();
+        stsServer.close();
+        webServer.close();
+      }
+
+      // Cycle 2: start again and stop in reverse order (S3G first, then STS) to verify repeated lifecycle safety.
+      conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+      conf.set(S3STSConfigKeys.OZONE_S3G_STS_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+      ExposedS3GatewayHttpServer s3Server2 = new ExposedS3GatewayHttpServer(conf);
+      ExposedS3STSHttpServer stsServer2 = new ExposedS3STSHttpServer(conf);
+      try {
+        s3Server2.start();
+        stsServer2.start();
+        s3Server2.stop();
+        HttpResponse stsResp = sendRequest(stsServer2.getHttpAddress(), "POST", "/");
+        assertTrue(stsResp.status == 400 || stsResp.status == 403,
+            "Unexpected STS status after S3G stop: " + stsResp.status + " body=" + stsResp.body);
+        stsServer2.stop();
+      } finally {
+        s3Server2.close();
+        stsServer2.close();
+      }
+    } finally {
+      OzoneConfigurationHolder.resetConfiguration();
+    }
+  }
+
+  private static void assertHttpResponse(InetSocketAddress addr, String method, String path,
+      int expectedStatus, String expectedTrimmedBody) throws IOException {
+    HttpResponse resp = sendRequest(addr, method, path);
+    assertEquals(expectedStatus, resp.status, method + " " + path + " body=" + resp.body);
+    if (expectedTrimmedBody != null) {
+      assertEquals(expectedTrimmedBody, resp.body.trim(), method + " " + path);
+    }
+  }
+
+  private static HttpResponse sendRequest(InetSocketAddress addr, String method, String path) throws IOException {
+    URI uri = URI.create("http://127.0.0.1:" + addr.getPort() + path);
+    HttpURLConnection conn = (HttpURLConnection) uri.toURL().openConnection(Proxy.NO_PROXY);
+    conn.setRequestMethod(method);
+    conn.setConnectTimeout(5_000);
+    conn.setReadTimeout(5_000);
+    if ("PUT".equals(method) || "POST".equals(method)) {
+      conn.setDoOutput(true);
+      conn.getOutputStream().close();
+    }
+    try {
+      int status = conn.getResponseCode();
+      InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+      String body = stream == null ? "" : new String(stream.readAllBytes(), UTF_8);
+      return new HttpResponse(status, body);
+    } finally {
+      conn.disconnect();
+    }
+  }
+
+  private static final class HttpResponse {
+    private final int status;
+    private final String body;
+
+    private HttpResponse(int status, String body) {
+      this.status = status;
+      this.body = body;
     }
   }
 
@@ -233,6 +378,20 @@ class TestS3GatewayHttpServers {
     ExposedS3GatewayWebAdminServer(MutableConfigurationSource conf)
         throws IOException {
       super(conf, "s3g-web");
+    }
+
+    WebAppContext context() {
+      return getWebAppContext();
+    }
+  }
+
+  /** Exposes the web app context, which BaseHttpServer keeps protected. */
+  private static final class ExposedS3STSHttpServer
+      extends S3STSHttpServer {
+
+    ExposedS3STSHttpServer(MutableConfigurationSource conf)
+        throws IOException {
+      super(conf, "s3g-sts");
     }
 
     WebAppContext context() {

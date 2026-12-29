@@ -45,7 +45,7 @@ public class S3STSHttpServer extends BaseHttpServer {
     if (isEnabled()) {
       // Fail fast if the test override property is invalid
       S3STSUtils.getMinDurationSeconds(conf);
-      WeldCdiIntegration.enable(getWebAppContext());
+      WeldCdiIntegration.enable(getWebAppContext(), name);
     }
   }
 
