@@ -44,6 +44,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLER_COUNT_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
@@ -319,17 +320,44 @@ class TestLocalOzoneCluster {
         conf.get(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL));
     assertEquals(LocalOzoneCluster.LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT,
         conf.get(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL));
+    assertEquals(LocalOzoneCluster.LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT,
+        conf.get(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT));
+    assertEquals(LocalOzoneCluster.LOCAL_OM_FIRST_ELECTION_TIMEOUT_MIN_DEFAULT,
+        conf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
+    assertEquals(LocalOzoneCluster.LOCAL_OM_FIRST_ELECTION_TIMEOUT_MAX_DEFAULT,
+        conf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
 
     OzoneConfiguration userSeed = new OzoneConfiguration();
     userSeed.set(HDDS_INITIAL_HEARTBEAT_INTERVAL, "750ms", "test-ozone-site.xml");
     userSeed.set(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL, "2s", "test-ozone-site.xml");
     userSeed.set(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL, "500ms", "test-ozone-site.xml");
+    userSeed.set(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT, "2s", "test-ozone-site.xml");
+    userSeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, "400ms", "test-ozone-site.xml");
+    userSeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY, "600ms", "test-ozone-site.xml");
 
     OzoneConfiguration userConf = prepared(userSeed);
 
     assertEquals("750ms", userConf.get(HDDS_INITIAL_HEARTBEAT_INTERVAL));
     assertEquals("2s", userConf.get(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL));
     assertEquals("500ms", userConf.get(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL));
+    assertEquals("2s", userConf.get(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT));
+    assertEquals("400ms", userConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
+    assertEquals("600ms", userConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
+  }
+
+  @Test
+  void prepareConfigurationDoesNotMixPartialUserOmFirstElectionOverrideWithLocalDefault() throws Exception {
+    OzoneConfiguration minOnlySeed = new OzoneConfiguration();
+    minOnlySeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, "400ms", "test-ozone-site.xml");
+    OzoneConfiguration minOnlyConf = prepared(minOnlySeed);
+    assertEquals("400ms", minOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
+    assertNull(minOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
+
+    OzoneConfiguration maxOnlySeed = new OzoneConfiguration();
+    maxOnlySeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY, "500ms", "test-ozone-site.xml");
+    OzoneConfiguration maxOnlyConf = prepared(maxOnlySeed);
+    assertNull(maxOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
+    assertEquals("500ms", maxOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
   }
 
   @Test

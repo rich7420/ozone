@@ -95,6 +95,7 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_DB_DIRS;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_GRPC_PORT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HANDLER_COUNT_KEY;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HA_PREFIX;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTPS_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTPS_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_ADDRESS_KEY;
@@ -199,6 +200,7 @@ import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
 import org.apache.hadoop.ozone.s3.OzoneConfigurationHolder;
+import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.util.function.CheckedSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -253,6 +255,13 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String LOCAL_INITIAL_HEARTBEAT_INTERVAL_DEFAULT = "250ms";
   static final String LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT = "250ms";
   static final String LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT = "100ms";
+  static final String LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT = "100ms";
+  static final String OM_FIRST_ELECTION_TIMEOUT_MIN_KEY =
+      OZONE_OM_HA_PREFIX + "." + RaftServerConfigKeys.Rpc.FIRST_ELECTION_TIMEOUT_MIN_KEY;
+  static final String OM_FIRST_ELECTION_TIMEOUT_MAX_KEY =
+      OZONE_OM_HA_PREFIX + "." + RaftServerConfigKeys.Rpc.FIRST_ELECTION_TIMEOUT_MAX_KEY;
+  static final String LOCAL_OM_FIRST_ELECTION_TIMEOUT_MIN_DEFAULT = "100ms";
+  static final String LOCAL_OM_FIRST_ELECTION_TIMEOUT_MAX_DEFAULT = "200ms";
   // Block size stays <= 10% of container size so SCM reuse (used + block <= size) reaches the 90% DN close threshold.
   static final String LOCAL_CONTAINER_SIZE_DEFAULT = "1GB";
   static final String LOCAL_BLOCK_SIZE_DEFAULT = "64MB";
@@ -597,7 +606,12 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         LOCAL_RATIS_RPC_TIMEOUT_SECONDS + "s");
     setLocalOverrideDuration(conf, HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT, "3s");
     conf.setIfUnset(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT,
-        "1s");
+        LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT);
+    if (!isUserConfigured(conf, OM_FIRST_ELECTION_TIMEOUT_MIN_KEY)
+        && !isUserConfigured(conf, OM_FIRST_ELECTION_TIMEOUT_MAX_KEY)) {
+      conf.set(OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, LOCAL_OM_FIRST_ELECTION_TIMEOUT_MIN_DEFAULT);
+      conf.set(OM_FIRST_ELECTION_TIMEOUT_MAX_KEY, LOCAL_OM_FIRST_ELECTION_TIMEOUT_MAX_DEFAULT);
+    }
     conf.setIfUnset(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL,
         LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT);
     // Shipped 5 GB container + max(20 GB, 2% capacity) free-space defaults reject writes on typical local disks.
@@ -767,6 +781,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
    * resource by its bare name, and {@link OzoneLocal#setConfigurationPath} absolutizes a {@code --conf}
    * path so a file with the same name stays a user choice.
    */
+  private static boolean isUserConfigured(OzoneConfiguration conf, String key) {
+    return conf.get(key) != null && userConfiguredSource(conf, key) != null;
+  }
+
   private static String userConfiguredSource(OzoneConfiguration conf, String key) {
     String[] sources = conf.getPropertySources(key);
     if (sources == null || sources.length == 0) {
