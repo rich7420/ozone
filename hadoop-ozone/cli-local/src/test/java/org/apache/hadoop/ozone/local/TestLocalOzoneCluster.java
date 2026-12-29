@@ -360,6 +360,72 @@ class TestLocalOzoneCluster {
   }
 
   @Test
+  void concurrentClusterOnSameDataDirIsRejected() throws Exception {
+    Path dataDir = tempDir.resolve("locked-local-ozone");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir).build();
+
+    try (LocalOzoneCluster first = newCluster(config)) {
+      first.prepareConfiguration();
+      Path marker = writeMarker(dataDir, "active");
+
+      IOException error = assertPrepareFails(config);
+
+      assertMessageContains(error, "already in use");
+      assertTrue(Files.exists(marker));
+    }
+  }
+
+  @Test
+  void formatAlwaysOnLockedDataDirDoesNotDeleteExistingState() throws Exception {
+    Path dataDir = tempDir.resolve("locked-format-always");
+    LocalOzoneClusterConfig owner = LocalOzoneClusterConfig.builder(dataDir).build();
+    LocalOzoneClusterConfig challenger = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+
+    try (LocalOzoneCluster first = newCluster(owner)) {
+      first.prepareConfiguration();
+      Path marker = writeMarker(dataDir, "keep me");
+
+      IOException error = assertPrepareFails(challenger);
+
+      assertMessageContains(error, "already in use");
+      assertTrue(Files.exists(marker));
+    }
+  }
+
+  @Test
+  void ephemeralFailureOnLockedDataDirDoesNotDeleteDataDir() throws Exception {
+    Path dataDir = tempDir.resolve("locked-ephemeral");
+    LocalOzoneClusterConfig owner = LocalOzoneClusterConfig.builder(dataDir).build();
+    LocalOzoneClusterConfig challenger = LocalOzoneClusterConfig.builder(dataDir)
+        .setEphemeral(true)
+        .build();
+
+    try (LocalOzoneCluster first = newCluster(owner)) {
+      first.prepareConfiguration();
+      Path marker = writeMarker(dataDir, "keep me");
+
+      IOException error = assertPrepareFails(challenger);
+
+      assertMessageContains(error, "already in use");
+      assertTrue(Files.exists(dataDir));
+      assertTrue(Files.exists(marker));
+    }
+  }
+
+  @Test
+  void lockIsReleasedOnCloseAllowingSubsequentPrepare() throws Exception {
+    Path dataDir = tempDir.resolve("reusable-lock");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir).build();
+
+    LocalOzoneCluster.PreparedConfiguration first = prepare(config);
+    LocalOzoneCluster.PreparedConfiguration second = prepare(config);
+
+    assertEquals(first.getScmPort(), second.getScmPort());
+  }
+
+  @Test
   void prepareConfigurationRejectsRegularFileDataDir() throws Exception {
     Path dataDir = tempDir.resolve("not-a-directory");
     Files.write(dataDir, "file".getBytes(UTF_8));

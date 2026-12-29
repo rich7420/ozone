@@ -103,8 +103,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -161,6 +169,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       LoggerFactory.getLogger(LocalOzoneCluster.class);
 
   static final String PORTS_STATE_FILE_NAME = "ports.properties";
+  static final String LOCK_FILE_NAME = ".ozone-local.lock";
 
   private static final String METADATA_DIR_NAME = "metadata";
   private static final String SCM_DIR_NAME = "scm";
@@ -253,6 +262,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private final List<HddsDatanodeService> datanodes = new ArrayList<>();
   private boolean previousMetricsMiniClusterMode;
   private boolean metricsMiniClusterModeEnabled;
+  private FileChannel dataDirLockChannel;
+  private FileLock dataDirLock;
+  private boolean ownsDataDirLock;
 
   public LocalOzoneCluster(LocalOzoneClusterConfig config,
       OzoneConfiguration seedConfiguration) {
@@ -316,6 +328,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     List<OzoneConfiguration> datanodeConfigurations =
         configureDatanodes(conf, persistedPorts, portAllocator);
 
+    acquireDataDirLock();
     prepareStorageLayout();
     createServiceDirectories();
     persistedPorts.store();
@@ -390,8 +403,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     try {
       stopServices();
     } finally {
-      // Ephemeral mode owns the data directory lifecycle for short-lived runs.
-      if (config.isEphemeral()) {
+      boolean shouldDeleteEphemeral = config.isEphemeral() && ownsDataDirLock;
+      releaseDataDirLock();
+      // Ephemeral mode owns the data directory lifecycle only when this instance acquired the lock.
+      if (shouldDeleteEphemeral) {
         try {
           deleteDirectory(config.getDataDir());
         } catch (IOException ex) {
@@ -928,10 +943,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     OzoneConfigurationHolder.setConfiguration(new OzoneConfiguration(conf));
     // Assigned first so start()'s stopServices() rollback stops a failed call().
     s3Gateway = new Gateway();
-    // call(), not execute(): GenericCli#printError drops the cause and can exit the JVM.
+    // startEmbedded(), not call(): OzoneLocal owns the shutdown hook so S3 Gateway is not stopped twice.
     // parseArgs() sets the parse result Gateway#start reads.
     s3Gateway.getCmd().parseArgs();
-    s3Gateway.call();
+    s3Gateway.startEmbedded();
   }
 
   /**
@@ -1087,8 +1102,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private void prepareStorageLayout() throws IOException {
     switch (config.getFormatMode()) {
     case ALWAYS:
-      LOG.info("Removing local Ozone data dir {} (format mode ALWAYS).", config.getDataDir());
-      deleteDirectory(config.getDataDir());
+      LOG.info("Clearing local Ozone data dir {} (format mode ALWAYS).", config.getDataDir());
+      clearDirectoryExcept(config.getDataDir(), lockFile());
       createBaseLayout();
       break;
     case NEVER:
@@ -1100,6 +1115,63 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     default:
       throw new IOException("Unsupported format mode "
           + config.getFormatMode() + ".");
+    }
+  }
+
+  private void acquireDataDirLock() throws IOException {
+    if (ownsDataDirLock) {
+      return;
+    }
+    Files.createDirectories(config.getDataDir());
+    Path lockPath = lockFile();
+    FileChannel channel = FileChannel.open(lockPath,
+        StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+    FileLock lock;
+    try {
+      lock = channel.tryLock();
+    } catch (OverlappingFileLockException ex) {
+      lock = null;
+    } catch (IOException ex) {
+      IOUtils.closeQuietly(channel);
+      throw ex;
+    }
+    if (lock == null) {
+      String owner = readLockOwner(lockPath);
+      IOUtils.closeQuietly(channel);
+      throw new IOException("Local Ozone data dir " + config.getDataDir()
+          + " is already in use" + (owner.isEmpty() ? "." : " (PID " + owner + ")."));
+    }
+    try {
+      channel.truncate(0);
+      byte[] pidBytes = (ProcessHandle.current().pid() + System.lineSeparator()).getBytes(StandardCharsets.UTF_8);
+      ByteBuffer buffer = ByteBuffer.wrap(pidBytes);
+      while (buffer.hasRemaining()) {
+        channel.write(buffer);
+      }
+      channel.force(true);
+    } catch (IOException ex) {
+      IOUtils.closeQuietly(lock, channel);
+      throw ex;
+    }
+    dataDirLockChannel = channel;
+    dataDirLock = lock;
+    ownsDataDirLock = true;
+  }
+
+  private void releaseDataDirLock() {
+    FileLock lock = dataDirLock;
+    FileChannel channel = dataDirLockChannel;
+    dataDirLock = null;
+    dataDirLockChannel = null;
+    ownsDataDirLock = false;
+    IOUtils.close(LOG, lock, channel);
+  }
+
+  private static String readLockOwner(Path lockPath) {
+    try {
+      return Files.readString(lockPath, StandardCharsets.UTF_8).trim();
+    } catch (IOException ignored) {
+      return "";
     }
   }
 
@@ -1204,6 +1276,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     return config.getDataDir().resolve(PORTS_STATE_FILE_NAME);
   }
 
+  private Path lockFile() {
+    return config.getDataDir().resolve(LOCK_FILE_NAME);
+  }
+
   private static String address(String host, int port) {
     return HddsUtils.getHostPortString(host, port);
   }
@@ -1221,6 +1297,21 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
           () -> paths.sorted(Comparator.reverseOrder()).iterator();
       for (Path path : deleteOrder) {
         Files.deleteIfExists(path);
+      }
+    }
+  }
+
+  private static void clearDirectoryExcept(Path directory, Path keepFile) throws IOException {
+    if (!Files.exists(directory)) {
+      return;
+    }
+    try (Stream<Path> paths = Files.walk(directory)) {
+      Iterable<Path> deleteOrder =
+          () -> paths.sorted(Comparator.reverseOrder()).iterator();
+      for (Path path : deleteOrder) {
+        if (!path.equals(directory) && !path.equals(keepFile)) {
+          Files.deleteIfExists(path);
+        }
       }
     }
   }
@@ -1402,8 +1493,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       if (!dirty && Files.exists(path)) {
         return;
       }
-      try (OutputStream output = Files.newOutputStream(path)) {
-        properties.store(output, "Local Ozone reserved ports");
+      Path tempFile = path.resolveSibling(path.getFileName() + ".tmp." + ProcessHandle.current().pid());
+      try {
+        try (OutputStream output = Files.newOutputStream(tempFile)) {
+          properties.store(output, "Local Ozone reserved ports");
+        }
+        try {
+          Files.move(tempFile, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException ex) {
+          Files.move(tempFile, path, StandardCopyOption.REPLACE_EXISTING);
+        }
+      } finally {
+        Files.deleteIfExists(tempFile);
       }
       dirty = false;
     }

@@ -400,6 +400,16 @@ class TestOzoneLocal {
   }
 
   @Test
+  void resolveConfigUsesIsolatedTempDirForEphemeralWithoutDataDir() {
+    LocalOzoneClusterConfig first = resolveWithFallbackDefaults("--ephemeral");
+    LocalOzoneClusterConfig second = resolveWithFallbackDefaults("--ephemeral");
+
+    assertTrue(first.isEphemeral());
+    assertThat(first.getDataDir()).isNotEqualTo(LocalOzoneClusterConfig.DEFAULT_DATA_DIR);
+    assertThat(first.getDataDir()).isNotEqualTo(second.getDataDir());
+  }
+
+  @Test
   void resolveConfigAllowsReconToBeNegated() {
     LocalOzoneClusterConfig config = resolve("--no-recon");
 

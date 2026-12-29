@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +36,9 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.ITypeConverter;
+import picocli.CommandLine.Model.CommandSpec;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Spec;
 
 /**
  * CLI entry point for local single-node Ozone.
@@ -160,6 +163,9 @@ public class OzoneLocal extends GenericCli {
   @Command(name = "run",
       description = "Start SCM, OM, datanodes, and optional S3 Gateway and Recon in one local process")
   static class RunCommand extends AbstractSubcommand implements Callable<Void> {
+
+    @Spec
+    private CommandSpec spec;
 
     @Option(names = "--data-dir",
         defaultValue = DEFAULT_DATA_DIR_VALUE,
@@ -317,7 +323,7 @@ public class OzoneLocal extends GenericCli {
       validatePort(reconPort, "--recon-port");
       validateStartupTimeout();
 
-      return LocalOzoneClusterConfig.builder(dataDir)
+      return LocalOzoneClusterConfig.builder(resolveDataDir())
           .setFormatMode(formatMode)
           .setDatanodes(datanodes)
           .setHost(host)
@@ -331,6 +337,23 @@ public class OzoneLocal extends GenericCli {
           .setEphemeral(ephemeral)
           .setStartupTimeout(startupTimeout)
           .build();
+    }
+
+    private Path resolveDataDir() {
+      if (!ephemeral || isDataDirExplicitlyConfigured()) {
+        return dataDir;
+      }
+      return Paths.get(System.getProperty("java.io.tmpdir"), "ozone-local-" + UUID.randomUUID());
+    }
+
+    private boolean isDataDirExplicitlyConfigured() {
+      if (spec != null && spec.commandLine() != null
+          && spec.commandLine().getParseResult() != null
+          && spec.commandLine().getParseResult().hasMatchedOption("--data-dir")) {
+        return true;
+      }
+      String envDataDir = System.getenv(ENV_DATA_DIR);
+      return envDataDir != null && !envDataDir.isEmpty();
     }
 
     private void validateStartupTimeout() {

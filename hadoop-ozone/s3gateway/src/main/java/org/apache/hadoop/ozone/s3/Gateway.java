@@ -87,6 +87,23 @@ public class Gateway extends GenericCli implements Callable<Void> {
 
   @Override
   public Void call() throws Exception {
+    startEmbedded();
+
+    ShutdownHookManager.get().addShutdownHook(() -> {
+      try {
+        stop();
+      } catch (Exception e) {
+        LOG.error("Error during stop S3Gateway", e);
+      }
+    }, DEFAULT_SHUTDOWN_HOOK_PRIORITY);
+    return null;
+  }
+
+  /**
+   * Initializes and starts the S3 Gateway without registering a JVM shutdown hook, for callers
+   * that own the gateway lifecycle (such as {@code ozone local}).
+   */
+  public void startEmbedded() throws Exception {
     OzoneConfiguration ozoneConfiguration = getOzoneConf();
     OzoneConfigurationHolder.setConfiguration(ozoneConfiguration);
     TracingUtil.installMdcContextStorage();
@@ -102,15 +119,6 @@ public class Gateway extends GenericCli implements Callable<Void> {
     versionMetrics = S3GatewayVersionMetrics.create();
     nettyMetrics = NettyMetrics.create();
     start();
-
-    ShutdownHookManager.get().addShutdownHook(() -> {
-      try {
-        stop();
-      } catch (Exception e) {
-        LOG.error("Error during stop S3Gateway", e);
-      }
-    }, DEFAULT_SHUTDOWN_HOOK_PRIORITY);
-    return null;
   }
 
   public void start() throws IOException {
