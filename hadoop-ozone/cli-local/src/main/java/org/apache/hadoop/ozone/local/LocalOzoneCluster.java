@@ -167,6 +167,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -191,6 +192,7 @@ import org.apache.hadoop.hdds.scm.proxy.SCMClientConfig;
 import org.apache.hadoop.hdds.scm.server.SCMStorageConfig;
 import org.apache.hadoop.hdds.scm.server.StorageContainerManager;
 import org.apache.hadoop.hdds.server.http.HttpConfig;
+import org.apache.hadoop.hdds.tracing.TracingUtil;
 import org.apache.hadoop.hdds.utils.IOUtils;
 import org.apache.hadoop.hdds.utils.db.managed.ManagedRocksObjectUtils;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
@@ -207,6 +209,7 @@ import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
 import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.ratis.util.TimeDuration;
 import org.apache.ratis.util.function.CheckedSupplier;
 import org.slf4j.Logger;
@@ -369,7 +372,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private volatile boolean localS3TrafficReady;
   private volatile boolean localS3Ready;
   private ReconServer reconServer;
-  private final List<HddsDatanodeService> datanodes = new ArrayList<>();
+  private final List<HddsDatanodeService> datanodes = new CopyOnWriteArrayList<>();
   private boolean previousMetricsMiniClusterMode;
   private boolean metricsMiniClusterModeEnabled;
   private Path lockedCanonicalDir;
@@ -409,33 +412,50 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       throw new IOException("Local Ozone cluster is partially started.");
     }
 
+    AsyncServiceStart<Gateway> s3gStart = null;
+    AsyncServiceStart<Void> datanodesStart = null;
     try {
       long startupStartNanos = System.nanoTime();
       Duration startupTimeout = config.getStartupTimeout();
       enableSameJvmMetricsMode();
       PreparedConfiguration prepared = prepareConfiguration();
+      initializeProcessGlobals(prepared.getConfiguration());
+      if (config.isS3gEnabled()) {
+        // S3 Gateway binds Jetty/Weld/Jersey without touching OM/DN; keep traffic/readiness gated until cluster is up.
+        s3gStart = startS3GatewayAsync(new OzoneConfiguration(prepared.getConfiguration()));
+      }
       FutureTask<Void> rocksDbPreload = initializeStorage(prepared.getConfiguration());
       awaitRocksDbPreload(rocksDbPreload, remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
-      startScm(prepared.getConfiguration());
-      // Wait for local SCM leader before starting OM so OM#getScmInfo avoids a 2s failover retry sleep.
+      startScm(new OzoneConfiguration(prepared.getConfiguration()));
+      // Wait for local SCM leader before starting OM and datanodes so OM#getScmInfo avoids a 2s failover retry sleep.
       waitForScmLeader(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
-      startOm(prepared.getConfiguration());
-      startDatanodes(prepared.getDatanodeConfigurations());
+      // OM and datanodes depend only on SCM, so boot them concurrently.
+      datanodesStart = startDatanodesAsync(prepared.getDatanodeConfigurations());
+      startOm(new OzoneConfiguration(prepared.getConfiguration()));
+      datanodesStart.await(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+      datanodesStart = null;
       waitForClusterReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       if (config.isReconEnabled()) {
-        startRecon(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
-      }
-      if (config.isS3gEnabled()) {
-        localS3TrafficReady = true;
-        startS3Gateway(prepared.getConfiguration(),
+        startRecon(new OzoneConfiguration(prepared.getConfiguration()),
             remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+      }
+      if (s3gStart != null) {
+        s3Gateway = s3gStart.await(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+        s3gStart = null;
+        localS3TrafficReady = true;
         waitForS3GatewayReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
         provisionInitialBuckets(startupStartNanos, startupTimeout);
         localS3Ready = true;
       }
-    } catch (Exception ex) {
+    } catch (Exception | Error ex) {
       // Roll back without latching closed: the caller's close() still owns the
       // ephemeral data dir lifecycle.
+      if (datanodesStart != null) {
+        datanodesStart.cancelAndCleanup();
+      }
+      if (s3gStart != null && s3Gateway == null) {
+        s3gStart.cancelAndCleanup();
+      }
       stopServices();
       throw ex;
     }
@@ -1253,6 +1273,14 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     om.start();
   }
 
+  private static void initializeProcessGlobals(OzoneConfiguration conf) {
+    // Initialize process-wide Hadoop UGI and OpenTelemetry tracing once on the main thread
+    // before spawning parallel service startup workers.
+    UserGroupInformation.setConfiguration(conf);
+    TracingUtil.installMdcContextStorage();
+    TracingUtil.initTracing("OzoneLocal", conf);
+  }
+
   private void startDatanodes(List<OzoneConfiguration> datanodeConfigurations) {
     for (OzoneConfiguration dnConf : datanodeConfigurations) {
       // Track the datanode before start() so a failed start can still be
@@ -1263,18 +1291,24 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private void startS3Gateway(OzoneConfiguration conf, Duration timeout, Duration totalTimeout) throws Exception {
+  private AsyncServiceStart<Void> startDatanodesAsync(List<OzoneConfiguration> datanodeConfigurations) {
+    return AsyncServiceStart.launch("Datanodes", () -> {
+      startDatanodes(datanodeConfigurations);
+      return null;
+    }, () -> { });
+  }
+
+  private AsyncServiceStart<Gateway> startS3GatewayAsync(OzoneConfiguration conf) {
     configureLocalWeldThreadPool();
     LocalS3AuthVerifier localVerifier = createLocalS3AuthVerifier();
     Gateway gateway = new Gateway();
     // startEmbeddedForLocal(), not call(): OzoneLocal owns the shutdown hook and passes any
     // in-memory local SigV4 verifier without touching OzoneConfiguration.
     gateway.getCmd().parseArgs();
-    executeWithinStartupTimeout("S3 Gateway", () -> {
+    return AsyncServiceStart.launch("S3 Gateway", () -> {
       gateway.startEmbeddedForLocal(conf, localVerifier, () -> localS3TrafficReady, this::isLocalS3ClusterReady);
-      return null;
-    }, gateway::stop, timeout, totalTimeout);
-    s3Gateway = gateway;
+      return gateway;
+    }, gateway::stop);
   }
 
   private boolean isLocalS3ClusterReady() {
@@ -1371,33 +1405,91 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (timeout.isZero() || timeout.isNegative()) {
       throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".");
     }
-    // Saturate instead of overflowing Duration#toMillis() on huge timeouts.
-    long timeoutNanos = TimeUnit.NANOSECONDS.convert(timeout);
-    ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
-      Thread thread = new Thread(runnable, "local-startup-" + serviceName);
-      thread.setDaemon(true);
-      return thread;
-    });
-    Future<V> future = executor.submit(startup);
-    try {
-      return future.get(timeoutNanos, TimeUnit.NANOSECONDS);
-    } catch (TimeoutException ex) {
+    return AsyncServiceStart.launch(serviceName, startup, startupCleanup).await(timeout, reportedTimeout);
+  }
+
+  /**
+   * Runs an in-JVM service startup task on a single daemon worker so independent services can
+   * overlap during boot while preserving deterministic rollback cleanup on failure or timeout.
+   */
+  static final class AsyncServiceStart<V> {
+
+    private static final long ROLLBACK_CLEANUP_WAIT_SECONDS = 5L;
+
+    private final String serviceName;
+    private final ExecutorService executor;
+    private final Future<V> future;
+    private final AutoCloseable startupCleanup;
+    private boolean finished;
+
+    private AsyncServiceStart(String serviceName, Callable<V> startup, AutoCloseable startupCleanup) {
+      this.serviceName = serviceName;
+      this.startupCleanup = startupCleanup;
+      this.executor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "local-startup-" + serviceName);
+        thread.setDaemon(true);
+        return thread;
+      });
+      this.future = executor.submit(startup);
+    }
+
+    static <V> AsyncServiceStart<V> launch(String serviceName, Callable<V> startup, AutoCloseable startupCleanup) {
+      return new AsyncServiceStart<>(serviceName, startup, startupCleanup);
+    }
+
+    V await(Duration timeout, Duration reportedTimeout) throws Exception {
+      finished = true;
+      if (timeout.isZero() || timeout.isNegative()) {
+        future.cancel(true);
+        queueCleanup();
+        throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".");
+      }
+      // Saturate instead of overflowing Duration#toMillis() on huge timeouts.
+      long timeoutNanos = TimeUnit.NANOSECONDS.convert(timeout);
+      try {
+        return future.get(timeoutNanos, TimeUnit.NANOSECONDS);
+      } catch (TimeoutException ex) {
+        future.cancel(true);
+        queueCleanup();
+        throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".", ex);
+      } catch (InterruptedException ex) {
+        future.cancel(true);
+        queueCleanup();
+        Thread.currentThread().interrupt();
+        throw ex;
+      } catch (ExecutionException ex) {
+        IOUtils.close(LOG, startupCleanup);
+        Throwable cause = ex.getCause();
+        if (cause instanceof Error) {
+          throw (Error) cause;
+        }
+        throw cause instanceof Exception ? (Exception) cause : ex;
+      } finally {
+        // shutdown(), not shutdownNow(): the timeout/cancel path queues cleanup, which shutdownNow()
+        // would discard. The worker is a daemon thread, so it cannot keep the JVM alive.
+        executor.shutdown();
+      }
+    }
+
+    void cancelAndCleanup() {
+      if (finished) {
+        return;
+      }
+      finished = true;
       future.cancel(true);
-      executor.submit(() -> IOUtils.close(LOG, startupCleanup));
-      throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".", ex);
-    } catch (InterruptedException ex) {
-      future.cancel(true);
-      executor.submit(() -> IOUtils.close(LOG, startupCleanup));
-      Thread.currentThread().interrupt();
-      throw ex;
-    } catch (ExecutionException ex) {
-      IOUtils.close(LOG, startupCleanup);
-      Throwable cause = ex.getCause();
-      throw cause instanceof Exception ? (Exception) cause : ex;
-    } finally {
-      // shutdown(), not shutdownNow(): the timeout path queues the cleanup, which shutdownNow()
-      // would discard. The worker is a daemon thread, so it cannot keep the JVM alive.
+      Future<?> cleanupFuture = queueCleanup();
       executor.shutdown();
+      try {
+        cleanupFuture.get(ROLLBACK_CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS);
+      } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
+      } catch (TimeoutException | ExecutionException ignored) {
+        // Cleanup remains queued behind the startup task on the daemon worker.
+      }
+    }
+
+    private Future<?> queueCleanup() {
+      return executor.submit(() -> IOUtils.close(LOG, startupCleanup));
     }
   }
 

@@ -1823,6 +1823,40 @@ class TestLocalOzoneCluster {
   }
 
   @Test
+  void asyncServiceStartCancelAndCleanupStopsAlreadyStartedService() throws Exception {
+    AtomicBoolean cleanedUp = new AtomicBoolean();
+    LocalOzoneCluster.AsyncServiceStart<String> started =
+        LocalOzoneCluster.AsyncServiceStart.launch("S3 Gateway", () -> "ready", () -> cleanedUp.set(true));
+
+    started.cancelAndCleanup();
+
+    assertTrue(cleanedUp.get());
+  }
+
+  @Test
+  void asyncServiceStartCancelAndCleanupInterruptsBlockedTaskAndRunsCleanup() throws Exception {
+    CountDownLatch startedLatch = new CountDownLatch(1);
+    CountDownLatch interruptedLatch = new CountDownLatch(1);
+    AtomicBoolean cleanedUp = new AtomicBoolean();
+    LocalOzoneCluster.AsyncServiceStart<Void> blocked = LocalOzoneCluster.AsyncServiceStart.launch("S3 Gateway", () -> {
+      startedLatch.countDown();
+      try {
+        Thread.sleep(TimeUnit.MINUTES.toMillis(5));
+      } catch (InterruptedException ex) {
+        interruptedLatch.countDown();
+        Thread.currentThread().interrupt();
+      }
+      return null;
+    }, () -> cleanedUp.set(true));
+
+    assertTrue(startedLatch.await(5, TimeUnit.SECONDS));
+    blocked.cancelAndCleanup();
+
+    assertTrue(interruptedLatch.await(5, TimeUnit.SECONDS));
+    assertTrue(cleanedUp.get());
+  }
+
+  @Test
   void executeWithinStartupTimeoutFailsFastWhenStartupBlocks() throws Exception {
     CountDownLatch interrupted = new CountDownLatch(1);
 
