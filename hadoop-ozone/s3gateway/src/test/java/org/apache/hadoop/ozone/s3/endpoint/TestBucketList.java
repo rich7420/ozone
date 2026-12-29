@@ -32,7 +32,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.SplittableRandom;
 import java.util.stream.IntStream;
 import javax.xml.bind.JAXB;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
@@ -48,6 +54,7 @@ import org.apache.hadoop.security.UserGroupInformation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Testing basic object list browsing.
@@ -971,6 +978,136 @@ public class TestBucketList {
     assertEquals("aa", response.getCommonPrefixes().get(0).getPrefix().getName());
     assertEquals("baa", response.getCommonPrefixes().get(1).getPrefix().getName());
     assertTrue(response.getContents().isEmpty());
+  }
+
+  @Test
+  public void continuationTokenIgnoresStartAfter() throws Exception {
+    setup("a", "b", "c");
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 1);
+    ListObjectResponse first = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
+    assertThat(first.getContents()).extracting(k -> k.getKey().getName()).containsExactly("a");
+    assertTrue(first.isTruncated());
+
+    bucketEndpoint.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, first.getNextToken());
+    bucketEndpoint.queryParamsForTest().set(QueryParams.START_AFTER, "b");
+    ListObjectResponse second = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
+    assertThat(second.getContents()).extracting(k -> k.getKey().getName()).containsExactly("b");
+    assertTrue(second.isTruncated());
+  }
+
+  @Test
+  public void delimiterPaginationDoesNotTruncateWhenOnlySamePrefixRemains() throws Exception {
+    setup("p:a", "p:b");
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
+    bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, ":");
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 1);
+    ListObjectResponse response = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
+
+    assertThat(response.getCommonPrefixes()).extracting(p -> p.getPrefix().getName()).containsExactly("p:");
+    assertThat(response.getContents()).isEmpty();
+    assertFalse(response.isTruncated());
+    assertNull(response.getNextToken());
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {13L, 14L, 15L})
+  public void listObjectsV2PaginationPropertyFuzzMatchesModel(long seed) throws Exception {
+    String[] allKeys = {
+        "a", "b", "c", "d",
+        "dir/", "dir/a", "dir/b", "dir/sub/1", "dir/sub/2", "dir2/x",
+        "p:a", "p:b", "p:c", "q:a",
+        "sp ace/a+b", "sp ace/c%20d", "utf8/α", "z"
+    };
+    setup(allKeys);
+    Arrays.sort(allKeys);
+    SplittableRandom rng = new SplittableRandom(seed);
+    String[] prefixes = {"", "dir/", "p:", "p", "sp ace/", "utf8/", "missing/"};
+    String[] delimiters = {"", "/", ":"};
+    String[] startAfters = {"", "a", "b", "dir/", "dir/a", "p:a", "p:b", "z"};
+    int[] maxKeysChoices = {0, 1, 2, 3, 5};
+
+    for (int trial = 0; trial < 120; trial++) {
+      String prefix = prefixes[rng.nextInt(prefixes.length)];
+      String delimiter = delimiters[rng.nextInt(delimiters.length)];
+      String startAfter = startAfters[rng.nextInt(startAfters.length)];
+      int maxKeys = maxKeysChoices[rng.nextInt(maxKeysChoices.length)];
+      boolean sendStartAfterOnContinuation = rng.nextBoolean();
+      String label = "seed=" + seed + " trial=" + trial + " prefix=" + prefix
+          + " delim=" + delimiter + " sa=" + startAfter + " maxKeys=" + maxKeys;
+
+      List<String> gotKeys = new ArrayList<>();
+      List<String> gotPrefixes = new ArrayList<>();
+      String token = null;
+      Set<String> seenTokens = new HashSet<>();
+      int pages = 0;
+
+      while (true) {
+        BucketEndpoint ep = newBucketEndpointBuilder().setClient(client).build();
+        ep.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
+        ep.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
+        if (!prefix.isEmpty()) {
+          ep.queryParamsForTest().set(QueryParams.PREFIX, prefix);
+        }
+        if (!delimiter.isEmpty()) {
+          ep.queryParamsForTest().set(QueryParams.DELIMITER, delimiter);
+        }
+        if (!startAfter.isEmpty() && (token == null || sendStartAfterOnContinuation)) {
+          ep.queryParamsForTest().set(QueryParams.START_AFTER, startAfter);
+        }
+        if (token != null) {
+          ep.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, token);
+        }
+
+        ListObjectResponse page = (ListObjectResponse) ep.get(BUCKET_NAME).getEntity();
+        pages++;
+        int pageItems = page.getContents().size() + page.getCommonPrefixes().size();
+        assertEquals(pageItems, page.getKeyCount(), label);
+        assertTrue(pageItems <= maxKeys, label);
+        if (pages > 1) {
+          assertTrue(pageItems > 0, "Spurious empty continuation page: " + label);
+        }
+        page.getContents().forEach(k -> gotKeys.add(k.getKey().getName()));
+        page.getCommonPrefixes().forEach(p -> gotPrefixes.add(p.getPrefix().getName()));
+        if (!page.isTruncated()) {
+          break;
+        }
+        assertTrue(maxKeys > 0, "maxKeys=0 must not truncate: " + label);
+        token = page.getNextToken();
+        assertNotNull(token, label);
+        assertTrue(seenTokens.add(token), "Continuation token loop: " + label);
+        assertTrue(pages <= allKeys.length + 2, "Too many pages: " + label);
+      }
+
+      if (maxKeys == 0) {
+        assertTrue(gotKeys.isEmpty() && gotPrefixes.isEmpty(), label);
+        continue;
+      }
+
+      List<String> expectedKeys = new ArrayList<>();
+      Set<String> expectedPrefixes = new LinkedHashSet<>();
+      for (String k : allKeys) {
+        if (!k.startsWith(prefix)) {
+          continue;
+        }
+        if (!startAfter.isEmpty() && k.compareTo(startAfter) <= 0) {
+          continue;
+        }
+        String rel = k.substring(prefix.length());
+        int delimIdx = delimiter.isEmpty() ? -1 : rel.indexOf(delimiter);
+        if (delimIdx >= 0) {
+          String commonPrefix = prefix + rel.substring(0, delimIdx) + delimiter;
+          if (!startAfter.isEmpty() && startAfter.startsWith(commonPrefix)) {
+            continue;
+          }
+          expectedPrefixes.add(commonPrefix);
+        } else {
+          expectedKeys.add(k);
+        }
+      }
+      assertEquals(expectedKeys, gotKeys, "Keys mismatch: " + label);
+      assertEquals(new ArrayList<>(expectedPrefixes), gotPrefixes, "Prefixes mismatch: " + label);
+    }
   }
 
   private void createKeys(OzoneClient ozoneClient, String... keys) throws IOException {

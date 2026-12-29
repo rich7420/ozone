@@ -178,8 +178,10 @@ public class BucketEndpoint extends BucketOperationHandler {
     response.setContinueToken(continueToken);
     response.setStartAfter(EncodingTypeObject.createNullable(startAfter, encodingType));
 
+    String effectiveStartAfter = decodedToken != null ? null : startAfter;
     String prevDir = getPreviousDirectory(decodedToken, prefix, delimiter);
     String lastKey = null;
+    boolean truncated = false;
     int count = 0;
     if (maxKeys > 0) {
       try {
@@ -188,7 +190,7 @@ public class BucketEndpoint extends BucketOperationHandler {
           if (StringUtils.isNotEmpty(prefix) && !next.getName().startsWith(prefix)) {
             continue;
           }
-          if (startAfter != null && count == 0 && Objects.equals(startAfter, next.getName())) {
+          if (effectiveStartAfter != null && count == 0 && Objects.equals(effectiveStartAfter, next.getName())) {
             continue;
           }
           String relativeKeyName = next.getName().substring(prefix.length());
@@ -202,31 +204,42 @@ public class BucketEndpoint extends BucketOperationHandler {
               // delimiter /) also hit this branch and become a common prefix.
               String dirName = relativeKeyName.substring(0, delimiterIndex);
               if (!dirName.equals(prevDir)) {
-                prevDir = dirName;
                 String commonPrefix = prefix + dirName + delimiter;
                 // AWS omits common prefixes at or before start-after; startAfter also holds marker and key-marker.
-                if (StringUtils.startsWith(startAfter, commonPrefix)) {
+                if (StringUtils.startsWith(effectiveStartAfter, commonPrefix)) {
+                  prevDir = dirName;
                   continue;
                 }
+                if (count == maxKeys) {
+                  truncated = true;
+                  break;
+                }
+                prevDir = dirName;
                 response.addPrefix(EncodingTypeObject.createNullable(commonPrefix, encodingType));
                 count++;
+                lastKey = next.getName();
               }
             } else {
+              if (count == maxKeys) {
+                truncated = true;
+                break;
+              }
               // means our key is matched with prefix if prefix is given and it
               // does not have any common prefix.
               addKey(response, next, includeOwner);
               count++;
+              lastKey = next.getName();
             }
           } else {
+            if (count == maxKeys) {
+              truncated = true;
+              break;
+            }
             // means our key is matched with prefix if prefix is given and it
             // does not have any common prefix.
             addKey(response, next, includeOwner);
             count++;
-          }
-
-          if (count == maxKeys) {
             lastKey = next.getName();
-            break;
           }
         }
       } catch (RuntimeException ex) {
@@ -236,9 +249,7 @@ public class BucketEndpoint extends BucketOperationHandler {
 
     response.setKeyCount(count);
 
-    if (count < maxKeys) {
-      response.setTruncated(false);
-    } else if (ozoneKeyIterator.hasNext() && lastKey != null) {
+    if (truncated && lastKey != null) {
       response.setTruncated(true);
       ContinueToken nextToken = new ContinueToken(lastKey, prevDir);
       response.setNextToken(nextToken.encodeToString());
