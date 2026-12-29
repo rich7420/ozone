@@ -109,6 +109,16 @@ public class TestS3ActionOverrideForOwnerVerification {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
+  public void testGetBucketVersioningUsesGetBucketVersioningAction(boolean isStsEnabled) throws Exception {
+    final AtomicReference<String> actionAtBucketLookup = new AtomicReference<>();
+    final BucketEndpoint endpoint = newBucketEndpoint(actionAtBucketLookup, isStsEnabled);
+    endpoint.queryParamsForTest().set(QueryParams.VERSIONING, "");
+    endpoint.get("bucket");
+    assertEquals("GetBucketVersioning", actionAtBucketLookup.get());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
   public void testUploadPartCopyUsesGetObjectActionForSourceBucketOwnerLookup(boolean isStsEnabled) throws Exception {
     final AtomicReference<String> actionAtSourceBucketOwnerLookup = new AtomicReference<>();
     final ObjectEndpoint endpoint = newEndpoint(actionAtSourceBucketOwnerLookup, isStsEnabled);

@@ -27,8 +27,8 @@ import org.apache.hadoop.ozone.s3.util.S3Consts.QueryParams;
  * Rejects operations on bucket subresources that no other handler recognizes.
  * <p>
  * Subresources that have a handler ({@link BucketAclHandler}, {@link BucketGetLocationHandler},
- * {@link BucketLifecycleHandler}, {@link BucketTaggingHandler}, {@link ListMultipartUploadsHandler}) reject their own
- * unsupported HTTP methods.
+ * {@link BucketGetVersioningHandler}, {@link BucketLifecycleHandler}, {@link BucketTaggingHandler},
+ * {@link ListMultipartUploadsHandler}) reject their own unsupported HTTP methods.
  * <p>
  * Must be added to the chain before {@link BucketCrudHandler}. Otherwise, the requests fall through to another
  * operation of the same HTTP method: a GET returns a {@code ListBucketResult} body, a PUT creates the bucket and a
@@ -45,7 +45,7 @@ class BucketOperationNotImplementedHandler extends BucketOperationHandler {
       QueryParams.METADATA_JOURNAL_TABLE, QueryParams.METADATA_TABLE, QueryParams.METRICS, QueryParams.NOTIFICATION,
       QueryParams.OBJECT_LOCK, QueryParams.OWNERSHIP_CONTROLS, QueryParams.POLICY, QueryParams.POLICY_STATUS,
       QueryParams.PUBLIC_ACCESS_BLOCK, QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION,
-      QueryParams.VERSIONING, QueryParams.VERSIONS, QueryParams.WEBSITE);
+      QueryParams.VERSIONS, QueryParams.WEBSITE);
 
   // ListObjectVersions is implemented by BucketEndpoint
   private static final Set<String> GET_SUBRESOURCES = SUBRESOURCES.stream()

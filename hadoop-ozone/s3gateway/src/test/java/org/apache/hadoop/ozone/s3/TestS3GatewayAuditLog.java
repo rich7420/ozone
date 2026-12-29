@@ -128,6 +128,19 @@ public class TestS3GatewayAuditLog {
   }
 
   @Test
+  public void testGetBucketVersioning() throws Exception {
+    bucketEndpoint.queryParamsForTest().set("versioning", "");
+
+    bucketEndpoint.get(bucketName);
+
+    String expected = "INFO  | S3GAudit | org.apache.hadoop.ozone.s3.endpoint.EndpointBase | user=null | ip=null | " +
+        "op=GET_BUCKET_VERSIONING {\"versioning\":\"[]\",\"x-amz-request-id\":\"" +
+        requestIdentifier.getRequestId() + "\",\"x-amz-id-2\":\"" +
+        requestIdentifier.getAmzId() + "\"} | ret=SUCCESS | perf={}";
+    verifyLog(expected);
+  }
+
+  @Test
   public void testListBucket() throws Exception {
 
     rootEndpoint.get().getEntity();

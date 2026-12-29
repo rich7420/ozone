@@ -59,16 +59,17 @@ public class TestBucketNotImplemented {
         QueryParams.METADATA_CONFIGURATION, QueryParams.METADATA_INVENTORY_TABLE, QueryParams.METADATA_JOURNAL_TABLE,
         QueryParams.METADATA_TABLE, QueryParams.METRICS, QueryParams.NOTIFICATION, QueryParams.OBJECT_LOCK,
         QueryParams.OWNERSHIP_CONTROLS, QueryParams.POLICY, QueryParams.POLICY_STATUS, QueryParams.PUBLIC_ACCESS_BLOCK,
-        QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION, QueryParams.VERSIONING,
+        QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION,
         QueryParams.WEBSITE);
   }
 
   /**
-   * Same as {@link #subresources()}, plus location, uploads and versions, for which only GET (GetBucketLocation,
-   * ListMultipartUploads and ListObjectVersions) is implemented.
+   * Same as {@link #subresources()}, plus location, uploads, versioning and versions, for which only GET
+   * (GetBucketLocation, ListMultipartUploads, GetBucketVersioning and ListObjectVersions) is implemented.
    */
   private static Stream<String> putSubresources() {
-    return Stream.concat(subresources(), Stream.of(QueryParams.LOCATION, QueryParams.UPLOADS, QueryParams.VERSIONS));
+    return Stream.concat(subresources(),
+        Stream.of(QueryParams.LOCATION, QueryParams.UPLOADS, QueryParams.VERSIONING, QueryParams.VERSIONS));
   }
 
   /** Same as {@link #putSubresources()}, plus acl, for which only GET and PUT are implemented. */
