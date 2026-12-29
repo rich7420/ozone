@@ -20,9 +20,11 @@ package org.apache.hadoop.ozone.om;
 import static org.apache.hadoop.ozone.om.exceptions.OMException.ResultCodes.INVALID_REQUEST;
 
 import org.apache.hadoop.hdds.client.DefaultReplicationConfig;
+import org.apache.hadoop.hdds.client.ECReplicationConfig;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
 import org.apache.hadoop.hdds.protocol.proto.HddsProtos;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,6 +36,38 @@ public final class OzoneConfigUtil {
       LoggerFactory.getLogger(OzoneConfigUtil.class);
 
   private OzoneConfigUtil() {
+  }
+
+  public static ReplicationConfig resolveReplicationConfigForPreExecute(
+      HddsProtos.ReplicationType clientType,
+      HddsProtos.ReplicationFactor clientFactor,
+      HddsProtos.ECReplicationConfig clientECReplicationConfig,
+      DefaultReplicationConfig bucketDefaultReplicationConfig,
+      OzoneManager ozoneManager) throws OMException {
+    if (ozoneManager.isForceServerDefaultReplication()) {
+      // Single-node local clusters force server default replication on the leader in preExecute
+      // before Ratis serialization so apply and replay stay deterministic even if config changes.
+      ReplicationConfig forced = ozoneManager.getDefaultReplicationConfig();
+      ozoneManager.validateReplicationConfig(forced);
+      return forced;
+    }
+    return resolveReplicationConfigPreference(clientType, clientFactor,
+        clientECReplicationConfig, bucketDefaultReplicationConfig, ozoneManager);
+  }
+
+  public static void applyReplicationConfig(
+      OzoneManagerProtocolProtos.KeyArgs.Builder keyArgsBuilder,
+      ReplicationConfig replicationConfig) {
+    keyArgsBuilder.setType(replicationConfig.getReplicationType());
+    if (replicationConfig instanceof ECReplicationConfig) {
+      keyArgsBuilder.setFactor(HddsProtos.ReplicationFactor.ZERO);
+      keyArgsBuilder.setEcReplicationConfig(
+          ((ECReplicationConfig) replicationConfig).toProto());
+    } else {
+      keyArgsBuilder.clearEcReplicationConfig();
+      keyArgsBuilder.setFactor(
+          ReplicationConfig.getLegacyFactor(replicationConfig));
+    }
   }
 
   public static ReplicationConfig resolveReplicationConfigPreference(

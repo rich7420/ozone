@@ -18,6 +18,8 @@
 package org.apache.hadoop.ozone.om;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -25,7 +27,9 @@ import org.apache.hadoop.hdds.client.DefaultReplicationConfig;
 import org.apache.hadoop.hdds.client.ECReplicationConfig;
 import org.apache.hadoop.hdds.client.RatisReplicationConfig;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
+import org.apache.hadoop.hdds.client.StandaloneReplicationConfig;
 import org.apache.hadoop.hdds.protocol.proto.HddsProtos;
+import org.apache.hadoop.ozone.protocol.proto.OzoneManagerProtocolProtos;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -113,5 +117,64 @@ public class TestOzoneConfigUtil {
     // Client has no preference of type and bucket has ratis defaults, so it
     // should return ratis.
     assertEquals(ratisReplicationConfig, replicationConfig);
+  }
+
+  @Test
+  public void testForceServerDefaultReplicationInPreExecuteOnly()
+      throws Exception {
+    ReplicationConfig standaloneOne =
+        StandaloneReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE);
+    when(ozoneManager.getDefaultReplicationConfig()).thenReturn(standaloneOne);
+    when(ozoneManager.isForceServerDefaultReplication()).thenReturn(true);
+
+    ReplicationConfig fromRatis3 = OzoneConfigUtil.resolveReplicationConfigForPreExecute(
+        HddsProtos.ReplicationType.RATIS, HddsProtos.ReplicationFactor.THREE,
+        null, bucketECConfig, ozoneManager);
+    assertEquals(standaloneOne, fromRatis3);
+
+    ReplicationConfig fromEc = OzoneConfigUtil.resolveReplicationConfigForPreExecute(
+        HddsProtos.ReplicationType.EC, zeroFactor,
+        clientECReplicationConfig, bucketECConfig, ozoneManager);
+    assertEquals(standaloneOne, fromEc);
+
+    // Apply/replay path must honor the replicated KeyArgs deterministically, even when force is enabled.
+    ReplicationConfig applyRatis3 = OzoneConfigUtil.resolveReplicationConfigPreference(
+        HddsProtos.ReplicationType.RATIS, HddsProtos.ReplicationFactor.THREE,
+        null, bucketECConfig, ozoneManager);
+    assertEquals(ratis3ReplicationConfig, applyRatis3);
+
+    // When force is disabled, preExecute preserves normal client/bucket precedence.
+    when(ozoneManager.isForceServerDefaultReplication()).thenReturn(false);
+    assertEquals(ratis3ReplicationConfig, OzoneConfigUtil.resolveReplicationConfigForPreExecute(
+        HddsProtos.ReplicationType.RATIS, HddsProtos.ReplicationFactor.THREE,
+        null, bucketECConfig, ozoneManager));
+  }
+
+  @Test
+  public void testApplyReplicationConfigRewritesAndClearsEcFields() {
+    OzoneManagerProtocolProtos.KeyArgs.Builder builder =
+        OzoneManagerProtocolProtos.KeyArgs.newBuilder()
+            .setVolumeName("vol")
+            .setBucketName("bucket")
+            .setKeyName("key")
+            .setType(HddsProtos.ReplicationType.EC)
+            .setFactor(zeroFactor)
+            .setEcReplicationConfig(clientECReplicationConfig);
+
+    ReplicationConfig standaloneOne =
+        StandaloneReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE);
+    OzoneConfigUtil.applyReplicationConfig(builder, standaloneOne);
+    OzoneManagerProtocolProtos.KeyArgs standaloneArgs = builder.build();
+    assertEquals(HddsProtos.ReplicationType.STAND_ALONE, standaloneArgs.getType());
+    assertEquals(HddsProtos.ReplicationFactor.ONE, standaloneArgs.getFactor());
+    assertFalse(standaloneArgs.hasEcReplicationConfig());
+
+    ECReplicationConfig ecConfig = new ECReplicationConfig("rs-3-2-1024K");
+    OzoneConfigUtil.applyReplicationConfig(builder, ecConfig);
+    OzoneManagerProtocolProtos.KeyArgs ecArgs = builder.build();
+    assertEquals(HddsProtos.ReplicationType.EC, ecArgs.getType());
+    assertEquals(HddsProtos.ReplicationFactor.ZERO, ecArgs.getFactor());
+    assertTrue(ecArgs.hasEcReplicationConfig());
+    assertEquals(ecConfig.toProto(), ecArgs.getEcReplicationConfig());
   }
 }

@@ -54,6 +54,7 @@ import org.apache.hadoop.crypto.CipherSuite;
 import org.apache.hadoop.crypto.CryptoProtocolVersion;
 import org.apache.hadoop.crypto.key.KeyProviderCryptoExtension;
 import org.apache.hadoop.hdds.client.ContainerBlockID;
+import org.apache.hadoop.hdds.client.ECReplicationConfig;
 import org.apache.hadoop.hdds.client.ReplicationConfig;
 import org.apache.hadoop.hdds.client.StandaloneReplicationConfig;
 import org.apache.hadoop.hdds.protocol.proto.HddsProtos;
@@ -66,6 +67,7 @@ import org.apache.hadoop.hdds.tracing.TracingUtil;
 import org.apache.hadoop.ozone.OzoneAcl;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
 import org.apache.hadoop.ozone.om.helpers.BucketEncryptionKeyInfo;
+import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.helpers.OmBucketInfo;
 import org.apache.hadoop.ozone.om.helpers.OmDirectoryInfo;
 import org.apache.hadoop.ozone.om.helpers.OmKeyInfo;
@@ -932,6 +934,58 @@ public class TestOMFileCreateRequest extends OMKeyRequestTests {
           GeneralSecurityException.class);
     } finally {
       when(ozoneManager.getKmsProvider()).thenReturn(null);
+    }
+  }
+
+  @Test
+  public void testForceServerDefaultReplicationStampedInPreExecuteAndReplayed()
+      throws Exception {
+    ReplicationConfig standaloneOne =
+        StandaloneReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE);
+    when(ozoneManager.getDefaultReplicationConfig()).thenReturn(standaloneOne);
+    when(ozoneManager.isForceServerDefaultReplication()).thenReturn(true);
+
+    String nestedKey = "parent/sub/file-" + UUID.randomUUID();
+    OMRequestTestUtils.addVolumeAndBucketToDB(volumeName, bucketName,
+        omMetadataManager, getBucketLayout());
+
+    KeyArgs.Builder ecKeyArgs = KeyArgs.newBuilder()
+        .setVolumeName(volumeName)
+        .setBucketName(bucketName)
+        .setKeyName(nestedKey)
+        .setType(HddsProtos.ReplicationType.EC)
+        .setFactor(HddsProtos.ReplicationFactor.ZERO)
+        .setEcReplicationConfig(new ECReplicationConfig("rs-3-2-1024K").toProto())
+        .setDataSize(dataSize);
+    OMRequest omRequest = OMRequest.newBuilder()
+        .setCmdType(OzoneManagerProtocolProtos.Type.CreateFile)
+        .setClientId(UUID.randomUUID().toString())
+        .setCreateFileRequest(CreateFileRequest.newBuilder()
+            .setKeyArgs(ecKeyArgs)
+            .setIsOverwrite(false)
+            .setIsRecursive(true))
+        .build();
+
+    OMRequest modifiedOmRequest = getOMFileCreateRequest(omRequest).preExecute(ozoneManager);
+    KeyArgs stampedArgs = modifiedOmRequest.getCreateFileRequest().getKeyArgs();
+    assertEquals(HddsProtos.ReplicationType.STAND_ALONE, stampedArgs.getType());
+    assertEquals(HddsProtos.ReplicationFactor.ONE, stampedArgs.getFactor());
+    assertFalse(stampedArgs.hasEcReplicationConfig());
+
+    // Simulate follower apply or Ratis replay after force flag is disabled.
+    when(ozoneManager.isForceServerDefaultReplication()).thenReturn(false);
+    OMClientResponse response =
+        getOMFileCreateRequest(modifiedOmRequest).validateAndUpdateCache(ozoneManager, 100L);
+    assertEquals(OzoneManagerProtocolProtos.Status.OK, response.getOMResponse().getStatus());
+
+    long clientId = modifiedOmRequest.getCreateFileRequest().getClientID();
+    OmKeyInfo openKeyInfo = verifyPathInOpenKeyTable(nestedKey, clientId, true);
+    assertEquals(standaloneOne, openKeyInfo.getReplicationConfig());
+    if (getBucketLayout() == BucketLayout.LEGACY) {
+      OmKeyInfo parentDir = omMetadataManager.getKeyTable(getBucketLayout())
+          .get(omMetadataManager.getOzoneDirKey(volumeName, bucketName, "parent"));
+      assertNotNull(parentDir);
+      assertEquals(standaloneOne, parentDir.getReplicationConfig());
     }
   }
 

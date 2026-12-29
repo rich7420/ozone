@@ -86,6 +86,8 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_READ_THREADPOOL_K
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_S3_GPRC_SERVER_ENABLED;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_S3_GRPC_SERVER_ENABLED_DEFAULT;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_DEFAULT;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_FORCE_DEFAULT;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_TYPE_DEFAULT;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY;
@@ -477,6 +479,8 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
   private static final ObjectReader READER =
       new ObjectMapper().readerFor(OmMetricsInfo.class);
   private static final int SHUTDOWN_HOOK_PRIORITY = 30;
+  private final Object metricsFileLock = new Object();
+  private final Runnable omMetricsShutdownHook = this::saveOmMetrics;
   private final File omMetaDir;
   private boolean isAclEnabled;
   private final boolean isSpnegoEnabled;
@@ -515,6 +519,7 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
   private final boolean grpcBlockTokenEnabled;
   private final BucketLayout defaultBucketLayout;
   private ReplicationConfig defaultReplicationConfig;
+  private volatile boolean forceServerDefaultReplication;
 
   private final boolean isS3MultiTenancyEnabled;
   private final boolean isStrictS3;
@@ -543,7 +548,7 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
   private String omHostName;
 
   // Used in MiniOzoneCluster testing
-  private State omState;
+  private volatile State omState;
   private Thread emptier;
   private OzoneTrash ozoneTrash;
 
@@ -828,9 +833,6 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
     // init om execution flow for request
     omExecutionFlow = new OMExecutionFlow(this);
 
-    ShutdownHookManager.get().addShutdownHook(this::saveOmMetrics,
-        SHUTDOWN_HOOK_PRIORITY);
-
     if (isBootstrapping || isForcedBootstrapping) {
       omState = State.BOOTSTRAPPING;
     } else {
@@ -841,6 +843,7 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
         getOMServiceId(), getOMNodeId());
     bucketUtilizationMetrics = BucketUtilizationMetrics.create(metadataManager);
     omHostName = HddsUtils.getHostName(conf);
+    registerOmMetricsShutdownHook();
   }
 
   public void initializeEdekCache(OzoneConfiguration conf) {
@@ -1295,24 +1298,46 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
   }
 
   private void saveOmMetrics() {
-    try {
-      File parent = getTempMetricsStorageFile().getParentFile();
-      if (!parent.exists()) {
-        Files.createDirectories(parent.toPath());
+    synchronized (metricsFileLock) {
+      if (isStopped()) {
+        return;
       }
-      try (BufferedWriter writer = new BufferedWriter(
-          new OutputStreamWriter(Files.newOutputStream(getTempMetricsStorageFile().toPath()), UTF_8))) {
-        OmMetricsInfo metricsInfo = new OmMetricsInfo();
-        metricsInfo.setNumKeys(metrics.getNumKeys());
-        WRITER.writeValue(writer, metricsInfo);
-      }
+      try {
+        File parent = getTempMetricsStorageFile().getParentFile();
+        if (!parent.exists()) {
+          Files.createDirectories(parent.toPath());
+        }
+        try (BufferedWriter writer = new BufferedWriter(
+            new OutputStreamWriter(Files.newOutputStream(getTempMetricsStorageFile().toPath()), UTF_8))) {
+          OmMetricsInfo metricsInfo = new OmMetricsInfo();
+          metricsInfo.setNumKeys(metrics.getNumKeys());
+          WRITER.writeValue(writer, metricsInfo);
+        }
 
-      Files.move(getTempMetricsStorageFile().toPath(),
-          getMetricsStorageFile().toPath(), StandardCopyOption
-              .ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-    } catch (IOException ex) {
-      LOG.error("Unable to write the om Metrics file", ex);
+        Files.move(getTempMetricsStorageFile().toPath(),
+            getMetricsStorageFile().toPath(), StandardCopyOption
+                .ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      } catch (IOException ex) {
+        LOG.error("Unable to write the om Metrics file", ex);
+      }
     }
+  }
+
+  private void registerOmMetricsShutdownHook() {
+    ShutdownHookManager hookManager = ShutdownHookManager.get();
+    if (!hookManager.isShutdownInProgress()
+        && !hookManager.hasShutdownHook(omMetricsShutdownHook)) {
+      try {
+        hookManager.addShutdownHook(omMetricsShutdownHook, SHUTDOWN_HOOK_PRIORITY);
+      } catch (IllegalStateException ex) {
+        LOG.debug("Skipping OM metrics shutdown hook registration because JVM shutdown started", ex);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  public Runnable getOmMetricsShutdownHook() {
+    return omMetricsShutdownHook;
   }
 
   /**
@@ -2135,7 +2160,10 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
       omUpgradeFinalizeService.start();
     }
 
-    omState = State.RUNNING;
+    synchronized (metricsFileLock) {
+      omState = State.RUNNING;
+      registerOmMetricsShutdownHook();
+    }
     auditMap.put("NewOmState", omState.name());
     SYSTEMAUDIT.logWriteSuccess(buildAuditMessageForSuccess(OMSystemAction.STARTUP, auditMap));
   }
@@ -2221,7 +2249,10 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
       isOmGrpcServerRunning = true;
     }
     setStartTime();
-    omState = State.RUNNING;
+    synchronized (metricsFileLock) {
+      omState = State.RUNNING;
+      registerOmMetricsShutdownHook();
+    }
     auditMap.put("NewOmState", omState.name());
     SYSTEMAUDIT.logWriteSuccess(buildAuditMessageForSuccess(OMSystemAction.STARTUP, auditMap));
   }
@@ -2618,17 +2649,30 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
    */
   public boolean stop() {
     LOG.info("{}: Stopping Ozone Manager", omNodeDetails.getOMPrintInfo());
-    if (isStopped()) {
-      return false;
-    }
-    try {
-      omState = State.STOPPED;
-      IOUtils.close(LOG, reconfigurationHandler);
-      // Cancel the metrics timer and set to null.
+    synchronized (metricsFileLock) {
+      if (isStopped()) {
+        return false;
+      }
+      // Cancel the metrics timer before transitioning to STOPPED so any in-flight
+      // saveOmMetrics() drains under metricsFileLock before stop() returns.
       if (metricsTimer != null) {
         metricsTimer.cancel();
         metricsTimer = null;
       }
+      if (omState == State.RUNNING) {
+        saveOmMetrics();
+      }
+      omState = State.STOPPED;
+      if (!ShutdownHookManager.get().isShutdownInProgress()) {
+        try {
+          ShutdownHookManager.get().removeShutdownHook(omMetricsShutdownHook);
+        } catch (IllegalStateException ex) {
+          LOG.debug("Skipping OM metrics shutdown hook removal because JVM shutdown started", ex);
+        }
+      }
+    }
+    try {
+      IOUtils.close(LOG, reconfigurationHandler);
       omRpcServer.stop();
       if (isOmGrpcServerEnabled) {
         omS3gGrpcServer.stop();
@@ -5168,9 +5212,7 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
     metrics.setNumFiles(metadataManager
         .countEstimatedRowsInTable(metadataManager.getFileTable()));
 
-    // Delete the omMetrics file if it exists and save a new metrics file
-    // with new data
-    Files.deleteIfExists(getMetricsStorageFile().toPath());
+    // Atomically replace the omMetrics file under metricsFileLock.
     saveOmMetrics();
   }
 
@@ -5649,6 +5691,13 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
     return defaultReplicationConfig;
   }
 
+  public boolean isForceServerDefaultReplication() {
+    if (defaultReplicationConfig == null) {
+      setReplicationFromConfig();
+    }
+    return forceServerDefaultReplication;
+  }
+
   public void setReplicationFromConfig() {
     final String replication = configuration.getTrimmed(
         OZONE_SERVER_DEFAULT_REPLICATION_KEY,
@@ -5656,6 +5705,9 @@ public final class OzoneManager extends ServiceRuntimeInfoImpl
     final String type = configuration.getTrimmed(
         OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY,
         OZONE_SERVER_DEFAULT_REPLICATION_TYPE_DEFAULT);
+    forceServerDefaultReplication = configuration.getBoolean(
+        OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY,
+        OZONE_SERVER_DEFAULT_REPLICATION_FORCE_DEFAULT);
     defaultReplicationConfig = ReplicationConfig.parse(ReplicationType.valueOf(type),
         replication, configuration);
     LOG.info("Set default replication in OM: {}/{} -> {}", type, replication, defaultReplicationConfig);

@@ -18,22 +18,37 @@
 package org.apache.hadoop.ozone.local;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_ADDRESS_KEY;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.UUID;
+import org.apache.hadoop.hdds.client.ReplicationConfig;
+import org.apache.hadoop.hdds.client.ReplicationFactor;
+import org.apache.hadoop.hdds.client.ReplicationType;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.ozone.DataTestUtil;
+import org.apache.hadoop.ozone.client.BucketArgs;
 import org.apache.hadoop.ozone.client.OzoneBucket;
 import org.apache.hadoop.ozone.client.OzoneClient;
 import org.apache.hadoop.ozone.client.OzoneClientFactory;
+import org.apache.hadoop.ozone.client.OzoneKeyDetails;
 import org.apache.hadoop.ozone.client.OzoneVolume;
+import org.apache.hadoop.ozone.om.OzoneManager;
+import org.apache.hadoop.ozone.om.helpers.BucketLayout;
+import org.apache.hadoop.ozone.util.ShutdownHookManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -85,6 +100,101 @@ class TestLocalOzoneClusterRuntime {
 
     assertTrue(error.getMessage().contains("storage is not initialized"),
         error.getMessage());
+  }
+
+  @Test
+  void ephemeralClusterStopUnregistersOmMetricsHookAndDeletesDataDir() throws Exception {
+    Path dataDir = tempDir.resolve("ephemeral-clean-stop");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setS3gEnabled(false)
+        .setEphemeral(true)
+        .build();
+    Runnable omMetricsHook;
+    try (LocalOzoneCluster cluster = new LocalOzoneCluster(config, new OzoneConfiguration())) {
+      cluster.start();
+      assertTrue(Files.exists(dataDir));
+      OzoneManager om = cluster.getOzoneManager();
+      omMetricsHook = om.getOmMetricsShutdownHook();
+      assertTrue(ShutdownHookManager.get().hasShutdownHook(omMetricsHook),
+          "Running OM should have its metrics shutdown hook registered");
+    }
+    assertFalse(Files.exists(dataDir), "Ephemeral data dir must be deleted on close");
+    assertFalse(ShutdownHookManager.get().hasShutdownHook(omMetricsHook),
+        "Stopping local cluster must unregister the OM metrics shutdown hook");
+    // Even if JVM shutdown was already in progress when stop() ran, invoking the hook after stop must be a no-op.
+    omMetricsHook.run();
+    assertFalse(Files.exists(dataDir),
+        "Invoking OM metrics shutdown hook after stop must not recreate deleted ephemeral data dir");
+  }
+
+  @Test
+  void independentUnconfiguredClientWritesSingleAndMultiBlockKeysWithStandaloneReplication() throws Exception {
+    Path dataDir = tempDir.resolve("unconfigured-client-multiblock");
+    OzoneConfiguration serverSeed = new OzoneConfiguration();
+    // Use 1 MiB blocks so a 2.5 MiB write exercises multi-block allocateBlock on an unconfigured client.
+    serverSeed.set(OZONE_SCM_BLOCK_SIZE, "1MB");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setS3gEnabled(false)
+        .setEphemeral(true)
+        .build();
+    try (LocalOzoneCluster cluster = new LocalOzoneCluster(config, serverSeed)) {
+      cluster.start();
+
+      // Intentionally construct a raw OzoneConfiguration with ONLY the OM address (defaulting to RATIS/THREE).
+      OzoneConfiguration independentClientConf = new OzoneConfiguration();
+      independentClientConf.set(OZONE_OM_ADDRESS_KEY,
+          cluster.getDisplayHost() + ":" + cluster.getOmPort());
+
+      String volumeName = uniqueName("vol");
+      String bucketName = uniqueName("bucket");
+      byte[] smallPayload = "unconfigured-client-small".getBytes(UTF_8);
+      byte[] multiBlockPayload = new byte[(2 * 1024 * 1024) + 512 * 1024];
+      for (int i = 0; i < multiBlockPayload.length; i++) {
+        multiBlockPayload[i] = (byte) ((i * 31 + 17) & 0xFF);
+      }
+
+      try (OzoneClient client = OzoneClientFactory.getRpcClient(independentClientConf)) {
+        client.getObjectStore().createVolume(volumeName);
+        OzoneVolume volume = client.getObjectStore().getVolume(volumeName);
+        volume.createBucket(bucketName,
+            BucketArgs.newBuilder().setBucketLayout(BucketLayout.FILE_SYSTEM_OPTIMIZED).build());
+        OzoneBucket bucket = volume.getBucket(bucketName);
+
+        try (OutputStream out = bucket.createKey("nested/small.txt", smallPayload.length)) {
+          out.write(smallPayload);
+        }
+        // Pass size 0 so CreateKey allocates zero initial blocks and streaming forces allocateBlock RPCs.
+        try (OutputStream out = bucket.createKey("nested/streamed.bin", 0)) {
+          out.write(multiBlockPayload);
+        }
+        try (OutputStream out = bucket.createKey("nested/multiblock.bin", multiBlockPayload.length)) {
+          out.write(multiBlockPayload);
+        }
+
+        ReplicationConfig standaloneOne =
+            ReplicationConfig.fromTypeAndFactor(ReplicationType.STAND_ALONE, ReplicationFactor.ONE);
+        OzoneKeyDetails smallDetails = bucket.getKey("nested/small.txt");
+        assertEquals(standaloneOne, smallDetails.getReplicationConfig());
+        OzoneKeyDetails streamedDetails = bucket.getKey("nested/streamed.bin");
+        assertEquals(standaloneOne, streamedDetails.getReplicationConfig());
+        assertFalse(streamedDetails.getOzoneKeyLocations().isEmpty(),
+            "Zero-initial-size write must allocate blocks via allocateBlock");
+        OzoneKeyDetails multiDetails = bucket.getKey("nested/multiblock.bin");
+        assertEquals(standaloneOne, multiDetails.getReplicationConfig());
+        assertTrue(multiDetails.getOzoneKeyLocations().size() >= 3,
+            "2.5 MiB write with 1 MiB block size should allocate multiple blocks");
+
+        try (InputStream in = bucket.readKey("nested/streamed.bin")) {
+          assertArrayEquals(multiBlockPayload, in.readAllBytes());
+        }
+        try (InputStream in = bucket.readKey("nested/multiblock.bin")) {
+          assertArrayEquals(multiBlockPayload, in.readAllBytes());
+        }
+        OzoneBucket refreshedBucket = volume.getBucket(bucketName);
+        assertEquals(smallPayload.length + 2L * multiBlockPayload.length, refreshedBucket.getUsedBytes(),
+            "Quota accounting must match 1x STAND_ALONE/ONE replication");
+      }
+    }
   }
 
   private void startRuntimeAndCreateKey(LocalOzoneClusterConfig config,

@@ -73,6 +73,7 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_RATIS_MINIMUM_TIM
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_S3_GPRC_SERVER_ENABLED;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_TRANSPORT_CLASS;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY;
 import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_HTTP_ENABLED_KEY;
@@ -594,6 +595,7 @@ class TestLocalOzoneCluster {
         conf.get(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE));
     assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
     assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
+    assertTrue(conf.getBoolean(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, false));
     assertFalse(conf.getBoolean(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
     assertFalse(conf.getBoolean(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
 
@@ -605,6 +607,7 @@ class TestLocalOzoneCluster {
     userSeed.set(OZONE_OM_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
     userSeed.set(HDDS_DATANODE_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
     userSeed.set(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
+    userSeed.set(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, "false", "test-ozone-site.xml");
 
     OzoneConfiguration userConf = prepared(userSeed);
 
@@ -614,6 +617,7 @@ class TestLocalOzoneCluster {
     assertTrue(userConf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false));
+    assertFalse(userConf.getBoolean(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, true));
   }
 
   @Test

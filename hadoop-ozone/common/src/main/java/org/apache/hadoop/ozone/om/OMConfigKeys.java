@@ -361,6 +361,11 @@ public final class OMConfigKeys {
   public static final String OZONE_SERVER_DEFAULT_REPLICATION_TYPE_DEFAULT =
       ReplicationType.RATIS.toString();
 
+  public static final String OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY =
+      "ozone.server.default.replication.force";
+  public static final boolean OZONE_SERVER_DEFAULT_REPLICATION_FORCE_DEFAULT =
+      false;
+
   public static final String OZONE_OM_HA_PREFIX = "ozone.om.ha";
 
   public static final String OZONE_FS_TRASH_INTERVAL_KEY =

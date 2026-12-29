@@ -96,6 +96,11 @@ public class S3InitiateMultipartUploadRequest extends OMKeyRequest {
                 OMMultipartUploadUtils.getMultipartUploadId())
             .setModificationTime(Time.now())
             .setKeyName(keyPath);
+    if (ozoneManager.isForceServerDefaultReplication()) {
+      ReplicationConfig forced = ozoneManager.getDefaultReplicationConfig();
+      ozoneManager.validateReplicationConfig(forced);
+      OzoneConfigUtil.applyReplicationConfig(newKeyArgs, forced);
+    }
 
     generateRequiredEncryptionInfo(keyArgs, newKeyArgs, ozoneManager);
 

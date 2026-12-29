@@ -121,7 +121,7 @@ public class OMFileCreateRequest extends OMKeyRequest {
     final OmBucketInfo bucketInfo = ozoneManager
         .getBucketInfo(keyArgs.getVolumeName(), keyArgs.getBucketName());
     final ReplicationConfig repConfig = OzoneConfigUtil
-        .resolveReplicationConfigPreference(type, factor,
+        .resolveReplicationConfigForPreExecute(type, factor,
             keyArgs.getEcReplicationConfig(),
             bucketInfo.getDefaultReplicationConfig(),
             ozoneManager);
@@ -140,6 +140,9 @@ public class OMFileCreateRequest extends OMKeyRequest {
     KeyArgs.Builder newKeyArgs = keyArgs.toBuilder()
         .setModificationTime(Time.now()).setType(type).setFactor(factor)
         .setDataSize(requestedSize);
+    if (ozoneManager.isForceServerDefaultReplication()) {
+      OzoneConfigUtil.applyReplicationConfig(newKeyArgs, repConfig);
+    }
 
     newKeyArgs.addAllKeyLocations(omKeyLocationInfoList.stream()
         .map(info -> info.getProtobuf(

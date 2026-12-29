@@ -116,6 +116,7 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_S3_GPRC_SERVER_EN
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_SNAPSHOT_DIFF_DB_DIR;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_TRANSPORT_CLASS;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_TRANSPORT_CLASS_DEFAULT;
+import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY;
 import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_DB_DIR;
@@ -661,6 +662,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     return om.getOmRpcServerAddr().getPort();
   }
 
+  OzoneManager getOzoneManager() {
+    return om;
+  }
+
   @Override
   public String getOfsUri() {
     return "ofs://" + address(getDisplayHost(), getOmPort()) + "/" + resolveS3VolumeName();
@@ -895,6 +900,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     setLocalOverrideReplication(conf, OZONE_SERVER_DEFAULT_REPLICATION_KEY, ReplicationFactor.ONE);
     setLocalOverride(conf, OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY,
         ReplicationType.STAND_ALONE.name());
+    // External OFS/Hadoop/Ozone clients default to RATIS/THREE when unconfigured; force local STAND_ALONE/ONE on OM
+    // so dual-protocol `ozone fs -put "$OFS_URI/..."` and Spark/Iceberg clients work zero-config on a single datanode.
+    conf.setIfUnset(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, "true");
     setLocalOverride(conf, HDDS_CONTAINER_RATIS_ENABLED_KEY, false);
     // A single-node local cluster can heartbeat aggressively; this speeds
     // datanode registration and safe-mode exit.

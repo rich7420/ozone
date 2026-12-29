@@ -38,6 +38,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import org.apache.hadoop.hdds.client.ECReplicationConfig;
+import org.apache.hadoop.hdds.client.ReplicationConfig;
+import org.apache.hadoop.hdds.client.StandaloneReplicationConfig;
+import org.apache.hadoop.hdds.protocol.proto.HddsProtos;
 import org.apache.hadoop.hdds.utils.db.Table;
 import org.apache.hadoop.ozone.OzoneAcl;
 import org.apache.hadoop.ozone.OzoneConsts;
@@ -433,6 +437,67 @@ public class TestS3InitiateMultipartUploadRequest
 
     // Should not inherit parent ACCESS Acls
     assertThat(keyAcls).doesNotContainAnyElementsOf(parentAccessAcl);
+  }
+
+  @Test
+  public void testForceServerDefaultReplicationStampedInPreExecuteAndReplayed()
+      throws Exception {
+    String volumeName = UUID.randomUUID().toString();
+    String bucketName = UUID.randomUUID().toString();
+    String keyName = "mpu-" + UUID.randomUUID();
+    OMRequestTestUtils.addVolumeAndBucketToDB(volumeName, bucketName,
+        omMetadataManager, getBucketLayout());
+
+    ReplicationConfig standaloneOne =
+        StandaloneReplicationConfig.getInstance(HddsProtos.ReplicationFactor.ONE);
+    when(ozoneManager.getDefaultReplicationConfig()).thenReturn(standaloneOne);
+    when(ozoneManager.isForceServerDefaultReplication()).thenReturn(true);
+
+    OMRequest baseRequest = OMRequestTestUtils.createInitiateMPURequest(
+        volumeName, bucketName, keyName);
+    OzoneManagerProtocolProtos.KeyArgs ecKeyArgs =
+        baseRequest.getInitiateMultiPartUploadRequest().getKeyArgs().toBuilder()
+            .setType(HddsProtos.ReplicationType.EC)
+            .setFactor(HddsProtos.ReplicationFactor.ZERO)
+            .setEcReplicationConfig(new ECReplicationConfig("rs-3-2-1024K").toProto())
+            .build();
+    OMRequest ecRequest = baseRequest.toBuilder()
+        .setInitiateMultiPartUploadRequest(
+            baseRequest.getInitiateMultiPartUploadRequest().toBuilder()
+                .setKeyArgs(ecKeyArgs))
+        .build();
+
+    OMRequest modifiedRequest =
+        getS3InitiateMultipartUploadReq(ecRequest).preExecute(ozoneManager);
+    OzoneManagerProtocolProtos.KeyArgs stampedArgs =
+        modifiedRequest.getInitiateMultiPartUploadRequest().getKeyArgs();
+    assertEquals(HddsProtos.ReplicationType.STAND_ALONE, stampedArgs.getType());
+    assertEquals(HddsProtos.ReplicationFactor.ONE, stampedArgs.getFactor());
+    assertFalse(stampedArgs.hasEcReplicationConfig());
+
+    // Simulate follower apply or Ratis replay after force flag is disabled.
+    when(ozoneManager.isForceServerDefaultReplication()).thenReturn(false);
+    OMClientResponse response = getS3InitiateMultipartUploadReq(modifiedRequest)
+        .validateAndUpdateCache(ozoneManager, 100L);
+    assertEquals(OzoneManagerProtocolProtos.Status.OK, response.getOMResponse().getStatus());
+
+    String uploadId = stampedArgs.getMultipartUploadID();
+    String multipartKey = getMultipartKey(volumeName, bucketName, keyName, uploadId);
+    OmMultipartKeyInfo multipartKeyInfo =
+        omMetadataManager.getMultipartInfoTable().get(multipartKey);
+    assertNotNull(multipartKeyInfo);
+    assertEquals(standaloneOne, multipartKeyInfo.getReplicationConfig());
+    String multipartOpenKey = getBucketLayout().isFileSystemOptimized()
+        ? omMetadataManager.getMultipartKey(
+            omMetadataManager.getVolumeId(volumeName),
+            omMetadataManager.getBucketId(volumeName, bucketName),
+            omMetadataManager.getBucketId(volumeName, bucketName),
+            keyName, uploadId)
+        : multipartKey;
+    OmKeyInfo openMpuKeyInfo = omMetadataManager
+        .getOpenKeyTable(getBucketLayout()).get(multipartOpenKey);
+    assertNotNull(openMpuKeyInfo);
+    assertEquals(standaloneOne, openMpuKeyInfo.getReplicationConfig());
   }
 
 }
