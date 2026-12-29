@@ -20,8 +20,10 @@ package org.apache.hadoop.ozone.local;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_HEARTBEAT_INTERVAL;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_INITIAL_HEARTBEAT_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_MIN_DATANODE;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_PIPELINE_CREATION;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_TASK_SAFEMODE_WAIT_THRESHOLD;
@@ -30,6 +32,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_DATANODE_DIR_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_HTTP_POLICY_KEY;
@@ -250,6 +253,44 @@ class TestLocalOzoneCluster {
         () -> LocalOzoneCluster.validateAvailableDiskSpace(tempDir, conf, 4 * oneGiB, (long) (1.5 * oneGiB)));
     assertMessageContains(error, "Insufficient free disk space");
     assertMessageContains(error, OZONE_SCM_CONTAINER_SIZE);
+  }
+
+  @Test
+  void prepareConfigurationAppliesStartupPollDefaultsAndPreservesUserOverrides() throws Exception {
+    OzoneConfiguration conf = prepared(new OzoneConfiguration());
+
+    assertEquals(LocalOzoneCluster.LOCAL_INITIAL_HEARTBEAT_INTERVAL_DEFAULT,
+        conf.get(HDDS_INITIAL_HEARTBEAT_INTERVAL));
+    assertEquals(LocalOzoneCluster.LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT,
+        conf.get(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL));
+    assertEquals(LocalOzoneCluster.LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT,
+        conf.get(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL));
+
+    OzoneConfiguration userSeed = new OzoneConfiguration();
+    userSeed.set(HDDS_INITIAL_HEARTBEAT_INTERVAL, "750ms", "test-ozone-site.xml");
+    userSeed.set(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL, "2s", "test-ozone-site.xml");
+    userSeed.set(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL, "500ms", "test-ozone-site.xml");
+
+    OzoneConfiguration userConf = prepared(userSeed);
+
+    assertEquals("750ms", userConf.get(HDDS_INITIAL_HEARTBEAT_INTERVAL));
+    assertEquals("2s", userConf.get(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL));
+    assertEquals("500ms", userConf.get(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL));
+  }
+
+  @Test
+  void executeWithinStartupTimeoutFailsImmediatelyOnExpiredBudget() {
+    AtomicBoolean ran = new AtomicBoolean();
+    IOException error = assertThrows(IOException.class,
+        () -> LocalOzoneCluster.executeWithinStartupTimeout("S3 Gateway", () -> {
+          ran.set(true);
+          return 0;
+        }, () -> { }, Duration.ZERO));
+
+    assertMessageContains(error, "S3 Gateway");
+    assertFalse(ran.get());
+    assertEquals(Duration.ZERO, LocalOzoneCluster.remainingTimeout(
+        System.nanoTime() - TimeUnit.SECONDS.toNanos(10), Duration.ofSeconds(1)));
   }
 
   @Test

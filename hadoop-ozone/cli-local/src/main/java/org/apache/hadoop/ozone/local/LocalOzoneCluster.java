@@ -22,8 +22,10 @@ import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HO
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HTTP_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_DATANODE_HTTP_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_HEARTBEAT_INTERVAL;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_INITIAL_HEARTBEAT_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_MIN_DATANODE;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_PIPELINE_CREATION;
+import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_DATANODE_ADDRESS_KEY;
@@ -43,6 +45,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_ADDRES
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DB_DIRS;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_GRPC_PORT_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SNAPSHOT_DIR;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_STORAGE_DIR;
@@ -216,12 +219,15 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private static final String DATANODE_RATIS_DATASTREAM_PORT_KEY_SUFFIX = "ratis.datastream";
   private static final String DATANODE_REPLICATION_PORT_KEY_SUFFIX = "replication";
   private static final int LOCAL_RATIS_RPC_TIMEOUT_SECONDS = 1;
+  static final String LOCAL_INITIAL_HEARTBEAT_INTERVAL_DEFAULT = "250ms";
+  static final String LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT = "250ms";
+  static final String LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT = "100ms";
   // Block size stays <= 10% of container size so SCM reuse (used + block <= size) reaches the 90% DN close threshold.
   static final String LOCAL_CONTAINER_SIZE_DEFAULT = "1GB";
   static final String LOCAL_BLOCK_SIZE_DEFAULT = "64MB";
   static final String LOCAL_MIN_FREE_SPACE_DEFAULT = "512MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
-  private static final long READINESS_POLL_INTERVAL_MILLIS = 500;
+  private static final long READINESS_POLL_INTERVAL_MILLIS = 100;
   private static final long READINESS_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   private static final int MAX_PORT = 65_535;
@@ -299,19 +305,23 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
 
     try {
+      long startupStartNanos = System.nanoTime();
+      Duration startupTimeout = config.getStartupTimeout();
       enableSameJvmMetricsMode();
       PreparedConfiguration prepared = prepareConfiguration();
       validateAvailableDiskSpace(config.getDataDir(), prepared.getConfiguration());
       initializeStorage(prepared.getConfiguration());
       startScm(prepared.getConfiguration());
+      // Wait for local SCM leader before starting OM so OM#getScmInfo avoids a 2s failover retry sleep.
+      waitForScmLeader(remainingTimeout(startupStartNanos, startupTimeout));
       startOm(prepared.getConfiguration());
       startDatanodes(prepared.getDatanodeConfigurations());
-      waitForClusterReadiness(config.getStartupTimeout());
+      waitForClusterReadiness(remainingTimeout(startupStartNanos, startupTimeout));
       if (config.isReconEnabled()) {
-        startRecon(prepared.getConfiguration());
+        startRecon(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout));
       }
       if (config.isS3gEnabled()) {
-        startS3Gateway(prepared.getConfiguration());
+        startS3Gateway(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout));
       }
     } catch (Exception ex) {
       // Roll back without latching closed: the caller's close() still owns the
@@ -510,13 +520,17 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     // A single-node local cluster can heartbeat aggressively; this speeds
     // datanode registration and safe-mode exit.
     setLocalOverrideDuration(conf, HDDS_HEARTBEAT_INTERVAL, "1s");
+    conf.setIfUnset(HDDS_INITIAL_HEARTBEAT_INTERVAL, LOCAL_INITIAL_HEARTBEAT_INTERVAL_DEFAULT);
     setLocalOverride(conf, HDDS_SCM_SAFEMODE_PIPELINE_CREATION, false);
     setLocalOverride(conf, HDDS_SCM_SAFEMODE_MIN_DATANODE, config.getDatanodes());
+    conf.setIfUnset(HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL, LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT);
     setLocalOverrideDuration(conf, OZONE_OM_RATIS_MINIMUM_TIMEOUT_KEY,
         LOCAL_RATIS_RPC_TIMEOUT_SECONDS + "s");
     setLocalOverrideDuration(conf, HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT, "3s");
     conf.setIfUnset(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT,
         "1s");
+    conf.setIfUnset(OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL,
+        LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT);
     // Shipped 5 GB container + max(20 GB, 2% capacity) free-space defaults reject writes on typical local disks.
     conf.setIfUnset(OZONE_SCM_CONTAINER_SIZE, LOCAL_CONTAINER_SIZE_DEFAULT);
     conf.setIfUnset(OZONE_SCM_BLOCK_SIZE, LOCAL_BLOCK_SIZE_DEFAULT);
@@ -957,16 +971,19 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private void startS3Gateway(OzoneConfiguration conf) throws Exception {
+  private void startS3Gateway(OzoneConfiguration conf, Duration timeout) throws Exception {
     // Gateway reads the static holder; setConfiguration() keeps the first value.
     OzoneConfigurationHolder.resetConfiguration();
     OzoneConfigurationHolder.setConfiguration(new OzoneConfiguration(conf));
-    // Assigned first so start()'s stopServices() rollback stops a failed call().
-    s3Gateway = new Gateway();
+    Gateway gateway = new Gateway();
     // startEmbedded(), not call(): OzoneLocal owns the shutdown hook so S3 Gateway is not stopped twice.
     // parseArgs() sets the parse result Gateway#start reads.
-    s3Gateway.getCmd().parseArgs();
-    s3Gateway.startEmbedded();
+    gateway.getCmd().parseArgs();
+    executeWithinStartupTimeout("S3 Gateway", () -> {
+      gateway.startEmbedded();
+      return null;
+    }, gateway::stop, timeout);
+    s3Gateway = gateway;
   }
 
   /**
@@ -979,6 +996,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
    */
   static <V> V executeWithinStartupTimeout(String serviceName, Callable<V> startup,
       AutoCloseable startupCleanup, Duration timeout) throws Exception {
+    if (timeout.isZero() || timeout.isNegative()) {
+      throw new IOException("Local " + serviceName + " did not start within " + timeout + ".");
+    }
     ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
       Thread thread = new Thread(runnable, "local-startup-" + serviceName);
       thread.setDaemon(true);
@@ -1007,18 +1027,28 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private void startRecon(OzoneConfiguration conf) throws Exception {
+  private void startRecon(OzoneConfiguration conf, Duration timeout) throws Exception {
     // ReconServer reads ConfigurationProvider; setConfiguration() keeps the first value.
     ConfigurationProvider.resetConfiguration();
     ConfigurationProvider.setConfiguration(new OzoneConfiguration(conf));
     ReconServer recon = new ReconServer();
     recon.getCmd().parseArgs();
-    executeWithinStartupTimeout("Recon", recon::call, recon::stop, config.getStartupTimeout());
+    executeWithinStartupTimeout("Recon", recon::call, recon::stop, timeout);
     reconServer = recon;
+  }
+
+  private void waitForScmLeader(Duration timeout) throws Exception {
+    waitForReadiness(() -> scm.checkLeader() ? null : "SCM has no Ratis leader yet", "SCM", timeout);
   }
 
   private void waitForClusterReadiness(Duration timeout) throws Exception {
     waitForReadiness(this::clusterReadinessBlocker, "Ozone cluster", timeout);
+  }
+
+  static Duration remainingTimeout(long startNanos, Duration totalTimeout) {
+    Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+    Duration remaining = totalTimeout.minus(elapsed);
+    return remaining.isNegative() ? Duration.ZERO : remaining;
   }
 
   /** {@code blocker} returns why {@code subject} is not ready yet, or null once it is. */
