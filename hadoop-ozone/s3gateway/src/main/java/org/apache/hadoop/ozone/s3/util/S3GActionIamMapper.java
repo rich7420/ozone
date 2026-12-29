@@ -53,6 +53,16 @@ public final class S3GActionIamMapper {
       return "GetBucketLocation";
     case GET_BUCKET_VERSIONING:
       return "GetBucketVersioning";
+    case GET_BUCKET_CORS:
+      return "GetBucketCORS";
+    case GET_BUCKET_POLICY:
+      return "GetBucketPolicy";
+    case GET_BUCKET_OWNERSHIP_CONTROLS:
+      return "GetBucketOwnershipControls";
+    case GET_BUCKET_PUBLIC_ACCESS_BLOCK:
+      return "GetBucketPublicAccessBlock";
+    case GET_BUCKET_NOTIFICATION:
+      return "GetBucketNotification";
     case PUT_ACL:
       return "PutBucketAcl";
     case GET_BUCKET_TAGGING:

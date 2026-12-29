@@ -170,6 +170,18 @@ public enum S3ErrorTable {
   NO_SUCH_TAG_SET(
       "NoSuchTagSet", "The specified tag does not exist.", HTTP_NOT_FOUND),
 
+  NO_SUCH_CORS_CONFIGURATION(
+      "NoSuchCORSConfiguration", "The CORS configuration does not exist", HTTP_NOT_FOUND),
+
+  NO_SUCH_BUCKET_POLICY(
+      "NoSuchBucketPolicy", "The bucket policy does not exist", HTTP_NOT_FOUND),
+
+  OWNERSHIP_CONTROLS_NOT_FOUND(
+      "OwnershipControlsNotFoundError", "The bucket ownership controls were not found", HTTP_NOT_FOUND),
+
+  NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION(
+      "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found", HTTP_NOT_FOUND),
+
   MALFORMED_XML(
       "MalformedXML", "The XML you provided was not well-formed or did not " +
       "validate against our published schema", HTTP_BAD_REQUEST),

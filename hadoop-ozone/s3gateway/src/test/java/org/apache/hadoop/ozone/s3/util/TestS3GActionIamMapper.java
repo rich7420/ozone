@@ -36,6 +36,13 @@ public class TestS3GActionIamMapper {
     assertEquals("GetBucketAcl", S3GActionIamMapper.toS3ActionString(S3GAction.GET_ACL));
     assertEquals("GetBucketLocation", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_LOCATION));
     assertEquals("GetBucketVersioning", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_VERSIONING));
+    assertEquals("GetBucketCORS", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_CORS));
+    assertEquals("GetBucketPolicy", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_POLICY));
+    assertEquals("GetBucketOwnershipControls",
+        S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_OWNERSHIP_CONTROLS));
+    assertEquals("GetBucketPublicAccessBlock",
+        S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_PUBLIC_ACCESS_BLOCK));
+    assertEquals("GetBucketNotification", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_NOTIFICATION));
     assertEquals("PutBucketAcl", S3GActionIamMapper.toS3ActionString(S3GAction.PUT_ACL));
     assertEquals("ListBucketMultipartUploads", S3GActionIamMapper.toS3ActionString(S3GAction.LIST_MULTIPART_UPLOAD));
     assertEquals("DeleteObject", S3GActionIamMapper.toS3ActionString(S3GAction.MULTI_DELETE));

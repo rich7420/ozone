@@ -53,23 +53,23 @@ public class TestBucketNotImplemented {
 
   /** Bucket subresources that are not implemented for any HTTP method. */
   private static Stream<String> subresources() {
-    return Stream.of(QueryParams.ABAC, QueryParams.ACCELERATE, QueryParams.ANALYTICS, QueryParams.CORS,
+    return Stream.of(QueryParams.ABAC, QueryParams.ACCELERATE, QueryParams.ANALYTICS,
         QueryParams.DELETE, QueryParams.ENCRYPTION, QueryParams.INTELLIGENT_TIERING, QueryParams.INVENTORY,
         QueryParams.LOGGING, QueryParams.METADATA_ANNOTATION_TABLE,
         QueryParams.METADATA_CONFIGURATION, QueryParams.METADATA_INVENTORY_TABLE, QueryParams.METADATA_JOURNAL_TABLE,
-        QueryParams.METADATA_TABLE, QueryParams.METRICS, QueryParams.NOTIFICATION, QueryParams.OBJECT_LOCK,
-        QueryParams.OWNERSHIP_CONTROLS, QueryParams.POLICY, QueryParams.POLICY_STATUS, QueryParams.PUBLIC_ACCESS_BLOCK,
-        QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION,
+        QueryParams.METADATA_TABLE, QueryParams.METRICS, QueryParams.OBJECT_LOCK,
+        QueryParams.POLICY_STATUS, QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION,
         QueryParams.WEBSITE);
   }
 
   /**
-   * Same as {@link #subresources()}, plus location, uploads, versioning and versions, for which only GET
-   * (GetBucketLocation, ListMultipartUploads, GetBucketVersioning and ListObjectVersions) is implemented.
+   * Same as {@link #subresources()}, plus subresources for which only GET is implemented.
    */
   private static Stream<String> putSubresources() {
     return Stream.concat(subresources(),
-        Stream.of(QueryParams.LOCATION, QueryParams.UPLOADS, QueryParams.VERSIONING, QueryParams.VERSIONS));
+        Stream.of(QueryParams.LOCATION, QueryParams.UPLOADS, QueryParams.VERSIONING, QueryParams.VERSIONS,
+            QueryParams.CORS, QueryParams.POLICY, QueryParams.OWNERSHIP_CONTROLS,
+            QueryParams.PUBLIC_ACCESS_BLOCK, QueryParams.NOTIFICATION));
   }
 
   /** Same as {@link #putSubresources()}, plus acl, for which only GET and PUT are implemented. */

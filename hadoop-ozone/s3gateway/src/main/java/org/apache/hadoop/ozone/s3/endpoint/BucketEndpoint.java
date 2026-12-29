@@ -559,6 +559,7 @@ public class BucketEndpoint extends BucketOperationHandler {
     BucketOperationHandler chain = BucketOperationHandlerChain.newBuilder(this)
         .add(new BucketGetLocationHandler())
         .add(new BucketGetVersioningHandler())
+        .add(new BucketAbsentConfigDiscoveryHandler())
         .add(new BucketAclHandler())
         .add(new ListMultipartUploadsHandler())
         .add(new BucketTaggingHandler())

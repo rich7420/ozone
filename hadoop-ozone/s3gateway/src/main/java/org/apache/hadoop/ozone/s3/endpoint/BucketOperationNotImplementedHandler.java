@@ -47,9 +47,10 @@ class BucketOperationNotImplementedHandler extends BucketOperationHandler {
       QueryParams.PUBLIC_ACCESS_BLOCK, QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION,
       QueryParams.VERSIONS, QueryParams.WEBSITE);
 
-  // ListObjectVersions is implemented by BucketEndpoint
+  // ListObjectVersions and truthful absent-config GET discovery are implemented by dedicated handlers.
   private static final Set<String> GET_SUBRESOURCES = SUBRESOURCES.stream()
-      .filter(s -> !QueryParams.VERSIONS.equals(s))
+      .filter(s -> !QueryParams.VERSIONS.equals(s)
+          && !BucketAbsentConfigDiscoveryHandler.DISCOVERY_SUBRESOURCES.contains(s))
       .collect(Collectors.toUnmodifiableSet());
 
   @Override

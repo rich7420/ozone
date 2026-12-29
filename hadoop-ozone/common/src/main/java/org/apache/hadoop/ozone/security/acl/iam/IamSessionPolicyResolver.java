@@ -1138,6 +1138,16 @@ public final class IamSessionPolicyResolver {
         EnumSet.noneOf(ACLType.class)),
     GET_BUCKET_VERSIONING("s3:GetBucketVersioning", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
         EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_CORS("s3:GetBucketCORS", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
+        EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_POLICY("s3:GetBucketPolicy", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ, READ_ACL),
+        EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_OWNERSHIP_CONTROLS("s3:GetBucketOwnershipControls", ActionKind.BUCKET, EnumSet.of(READ),
+        EnumSet.of(READ), EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_PUBLIC_ACCESS_BLOCK("s3:GetBucketPublicAccessBlock", ActionKind.BUCKET, EnumSet.of(READ),
+        EnumSet.of(READ), EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_NOTIFICATION("s3:GetBucketNotification", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
+        EnumSet.noneOf(ACLType.class)),
     // Used for HeadBucket, ListObjects and ListObjectsV2 apis
     LIST_BUCKET("s3:ListBucket", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ, LIST), EnumSet.of(READ)),
     // Used for ListObjectVersions API
