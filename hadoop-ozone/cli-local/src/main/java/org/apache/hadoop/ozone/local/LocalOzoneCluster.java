@@ -312,6 +312,12 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String WELD_EXECUTOR_THREAD_POOL_TYPE_KEY = "org.jboss.weld.executor.threadPoolType";
   static final String WELD_EXECUTOR_THREAD_POOL_SIZE_KEY = "org.jboss.weld.executor.threadPoolSize";
   static final String WELD_EXECUTOR_THREAD_POOL_KEEP_ALIVE_KEY = "org.jboss.weld.executor.threadPoolKeepAliveTime";
+  static final String OM_RATIS_LOG_UNSAFE_FLUSH_KEY =
+      OZONE_OM_HA_PREFIX + ".raft.server.log.unsafe-flush.enabled";
+  static final String SCM_RATIS_LOG_UNSAFE_FLUSH_KEY =
+      OZONE_SCM_HA_PREFIX + ".raft.server.log.unsafe-flush.enabled";
+  static final String CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY = "ozone.client.hbase.enhancements.allowed";
+  static final String CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY = "ozone.client.stream.putblock.piggybacking";
   static final String LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT = "64MB";
   static final String LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT = "8MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
@@ -733,6 +739,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.setIfUnset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT, "0");
     conf.setIfUnset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT, "0");
     configureLocalFootprintDefaults(conf);
+    configureLocalPerformanceDefaults(conf);
 
     SCMClientConfig scmClientConfig = conf.getObject(SCMClientConfig.class);
     scmClientConfig.setMaxRetryTimeout(SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS);
@@ -775,6 +782,19 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.setIfUnset(DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
     conf.setIfUnset(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE, LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT);
     conf.setIfUnset(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE, LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT);
+  }
+
+  private void configureLocalPerformanceDefaults(OzoneConfiguration conf) {
+    // Piggybacking PutBlock onto WriteChunk eliminates a separate gRPC round-trip on small/medium object puts.
+    // Only enable piggybacking when the user has not explicitly disabled ozone.client.hbase.enhancements.allowed.
+    conf.setIfUnset(CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, "true");
+    if (conf.getBoolean(CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false)) {
+      conf.setIfUnset(CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, "true");
+    }
+    if (config.getDurabilityMode() == LocalOzoneClusterConfig.DurabilityMode.RELAXED) {
+      conf.setIfUnset(OM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true");
+      conf.setIfUnset(SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, "true");
+    }
   }
 
   private static boolean usesHadoopRpcOmTransport(OzoneConfiguration conf) {

@@ -358,10 +358,26 @@ class TestOzoneLocal {
         LocalOzoneClusterConfig.DEFAULT_PORT_VALUE);
     assertEnvDefault("ephemeral", OzoneLocal.ENV_EPHEMERAL,
         LocalOzoneClusterConfig.DEFAULT_EPHEMERAL_VALUE);
+    assertEquals("${env:" + OzoneLocal.ENV_DURABILITY + "}",
+        OzoneLocal.RunCommand.class.getDeclaredField("durabilityMode").getAnnotation(Option.class).defaultValue());
     assertEnvDefault("startupTimeout", OzoneLocal.ENV_STARTUP_TIMEOUT,
         LocalOzoneClusterConfig.DEFAULT_STARTUP_TIMEOUT_VALUE);
     assertEquals("${env:" + OzoneLocal.ENV_ENDPOINT_FILE + "}",
         OzoneLocal.RunCommand.class.getDeclaredField("endpointFile").getAnnotation(Option.class).defaultValue());
+  }
+
+  @Test
+  void resolveConfigResolvesDurabilityModeDefaultsAndOverrides() {
+    assertEquals(LocalOzoneClusterConfig.DurabilityMode.STANDARD, resolve().getDurabilityMode());
+    assertEquals(LocalOzoneClusterConfig.DurabilityMode.RELAXED, resolve("--ephemeral").getDurabilityMode());
+    assertEquals(LocalOzoneClusterConfig.DurabilityMode.STANDARD,
+        resolve("--ephemeral", "--durability", "standard").getDurabilityMode());
+    assertEquals(LocalOzoneClusterConfig.DurabilityMode.RELAXED,
+        resolve("--durability", "relaxed").getDurabilityMode());
+
+    OzoneLocal.RunCommand bad = new OzoneLocal.RunCommand();
+    assertThrows(CommandLine.ParameterException.class,
+        () -> new CommandLine(bad).parseArgs("--durability", "turbo"));
   }
 
   @Test

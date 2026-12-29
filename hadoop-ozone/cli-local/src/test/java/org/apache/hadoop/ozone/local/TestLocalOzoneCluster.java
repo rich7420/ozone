@@ -588,6 +588,10 @@ class TestLocalOzoneCluster {
         conf.get(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE));
     assertEquals(LocalOzoneCluster.LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT,
         conf.get(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE));
+    assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
+    assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
+    assertNull(conf.get(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY));
+    assertNull(conf.get(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY));
 
     OzoneConfiguration userSeed = new OzoneConfiguration();
     userSeed.set(OZONE_OM_HANDLER_COUNT_KEY, "16", "test-ozone-site.xml");
@@ -606,6 +610,42 @@ class TestLocalOzoneCluster {
     assertTrue(userConf.getBoolean(OZONE_OM_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false));
+  }
+
+  @Test
+  void prepareConfigurationAppliesDurabilityProfileAndRespectsClientOverrides() throws Exception {
+    LocalOzoneClusterConfig ephemeralConfig = LocalOzoneClusterConfig.builder(tempDir.resolve("ephemeral-relaxed"))
+        .setEphemeral(true)
+        .build();
+    assertEquals(LocalOzoneClusterConfig.DurabilityMode.RELAXED, ephemeralConfig.getDurabilityMode());
+    OzoneConfiguration ephemeralConf = prepare(ephemeralConfig).getConfiguration();
+    assertTrue(ephemeralConf.getBoolean(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, false));
+    assertTrue(ephemeralConf.getBoolean(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, false));
+    assertTrue(Boolean.parseBoolean(RatisUtil.newRaftProperties(ephemeralConf)
+        .get("raft.server.log.unsafe-flush.enabled")));
+
+    LocalOzoneClusterConfig ephemeralStandard = LocalOzoneClusterConfig.builder(tempDir.resolve("ephemeral-standard"))
+        .setEphemeral(true)
+        .setDurabilityMode(LocalOzoneClusterConfig.DurabilityMode.STANDARD)
+        .build();
+    OzoneConfiguration ephemeralStandardConf = prepare(ephemeralStandard).getConfiguration();
+    assertNull(ephemeralStandardConf.get(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY));
+    assertNull(ephemeralStandardConf.get(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY));
+
+    LocalOzoneClusterConfig persistentRelaxed = LocalOzoneClusterConfig.builder(tempDir.resolve("persistent-relaxed"))
+        .setDurabilityMode(LocalOzoneClusterConfig.DurabilityMode.RELAXED)
+        .build();
+    OzoneConfiguration persistentRelaxedConf = prepare(persistentRelaxed).getConfiguration();
+    assertTrue(persistentRelaxedConf.getBoolean(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, false));
+    assertTrue(persistentRelaxedConf.getBoolean(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, false));
+
+    // User disabling hbase.enhancements.allowed must suppress local piggybacking without warnings.
+    OzoneConfiguration disabledEnhancementsSeed = new OzoneConfiguration();
+    disabledEnhancementsSeed.set(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, "false",
+        "test-ozone-site.xml");
+    OzoneConfiguration disabledEnhancementsConf = prepared(disabledEnhancementsSeed);
+    assertFalse(disabledEnhancementsConf.getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, true));
+    assertFalse(disabledEnhancementsConf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
   }
 
   @Test

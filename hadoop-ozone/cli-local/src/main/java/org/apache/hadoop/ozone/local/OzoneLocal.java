@@ -91,6 +91,7 @@ public class OzoneLocal extends GenericCli {
   static final String ENV_RECON_ENABLED = "OZONE_LOCAL_RECON_ENABLED";
   static final String ENV_RECON_PORT = "OZONE_LOCAL_RECON_PORT";
   static final String ENV_EPHEMERAL = "OZONE_LOCAL_EPHEMERAL";
+  static final String ENV_DURABILITY = "OZONE_LOCAL_DURABILITY";
   static final String ENV_STARTUP_TIMEOUT = "OZONE_LOCAL_STARTUP_TIMEOUT";
   static final String ENV_BUCKETS = "OZONE_LOCAL_BUCKETS";
   static final String ENV_ENDPOINT_FILE = "OZONE_LOCAL_ENDPOINT_FILE";
@@ -132,6 +133,7 @@ public class OzoneLocal extends GenericCli {
   private static final String DEFAULT_EPHEMERAL_VALUE = "${env:"
       + ENV_EPHEMERAL + ":-"
       + LocalOzoneClusterConfig.DEFAULT_EPHEMERAL_VALUE + "}";
+  private static final String DEFAULT_DURABILITY_VALUE = "${env:" + ENV_DURABILITY + "}";
   private static final String DEFAULT_STARTUP_TIMEOUT_VALUE = "${env:"
       + ENV_STARTUP_TIMEOUT + ":-"
       + LocalOzoneClusterConfig.DEFAULT_STARTUP_TIMEOUT_VALUE + "}";
@@ -298,6 +300,12 @@ public class OzoneLocal extends GenericCli {
         description = "Delete the data directory on shutdown (uses a temporary directory if --data-dir is unset)")
     private boolean ephemeral;
 
+    @Option(names = "--durability",
+        converter = DurabilityModeConverter.class,
+        defaultValue = DEFAULT_DURABILITY_VALUE,
+        description = "Ratis log durability: standard (default for persistent) or relaxed (default for --ephemeral)")
+    private LocalOzoneClusterConfig.DurabilityMode durabilityMode;
+
     @Option(names = "--startup-timeout",
         converter = DurationConverter.class,
         defaultValue = DEFAULT_STARTUP_TIMEOUT_VALUE,
@@ -366,6 +374,9 @@ public class OzoneLocal extends GenericCli {
       }
       if (config.isReconEnabled()) {
         out().println("Recon endpoint: " + runtime.getReconEndpoint());
+      }
+      if (config.getDurabilityMode() == LocalOzoneClusterConfig.DurabilityMode.RELAXED && !config.isEphemeral()) {
+        out().println("Ratis durability is relaxed (--durability relaxed): recent writes may be lost on hard crash.");
       }
       out().println("Press Ctrl+C to stop.");
       out().flush();
@@ -449,6 +460,7 @@ public class OzoneLocal extends GenericCli {
           .setReconPort(reconPort)
           .setReconEnabled(reconEnabled)
           .setEphemeral(ephemeral)
+          .setDurabilityMode(durabilityMode)
           .setStartupTimeout(startupTimeout)
           .setBuckets(resolvedBuckets)
           .setEndpointFile(resolvedEndpointFile)
@@ -643,6 +655,23 @@ public class OzoneLocal extends GenericCli {
           // picocli's wrapper names the option but not the value, which may come from OZONE_LOCAL_FORMAT.
           throw new CommandLine.TypeConversionException("Invalid format mode '" + value
               + "'. Expected one of: if-needed, always, never.");
+        }
+      }
+    }
+
+    private static final class DurabilityModeConverter
+        implements ITypeConverter<LocalOzoneClusterConfig.DurabilityMode> {
+
+      @Override
+      public LocalOzoneClusterConfig.DurabilityMode convert(String value) {
+        if (value == null || value.isBlank()) {
+          return null;
+        }
+        try {
+          return LocalOzoneClusterConfig.DurabilityMode.fromString(value);
+        } catch (IllegalArgumentException ex) {
+          throw new CommandLine.TypeConversionException("Invalid durability mode '" + value
+              + "'. Expected one of: standard, relaxed.");
         }
       }
     }

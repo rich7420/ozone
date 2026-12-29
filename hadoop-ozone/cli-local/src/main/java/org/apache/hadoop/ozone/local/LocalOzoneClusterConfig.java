@@ -102,6 +102,7 @@ public final class LocalOzoneClusterConfig {
   private final int reconPort;
   private final boolean reconEnabled;
   private final boolean ephemeral;
+  private final DurabilityMode durabilityMode;
   private final Duration startupTimeout;
   private final List<String> buckets;
   private final Path endpointFile;
@@ -129,6 +130,9 @@ public final class LocalOzoneClusterConfig {
     reconPort = builder.reconPort;
     reconEnabled = builder.reconEnabled;
     ephemeral = builder.ephemeral;
+    durabilityMode = builder.durabilityMode != null
+        ? builder.durabilityMode
+        : (ephemeral ? DurabilityMode.RELAXED : DurabilityMode.STANDARD);
     startupTimeout = Objects.requireNonNull(builder.startupTimeout,
         "startupTimeout");
     buckets = normalizeBuckets(builder.buckets);
@@ -280,6 +284,15 @@ public final class LocalOzoneClusterConfig {
   }
 
   /**
+   * Returns the Raft log durability mode for the local runtime.
+   * Persistent clusters default to {@link DurabilityMode#STANDARD}; ephemeral clusters default to
+   * {@link DurabilityMode#RELAXED}.
+   */
+  public DurabilityMode getDurabilityMode() {
+    return durabilityMode;
+  }
+
+  /**
    * Returns how long the launcher should wait for local services to become
    * ready before failing startup.
    */
@@ -342,6 +355,30 @@ public final class LocalOzoneClusterConfig {
   }
 
   /**
+   * Raft log flush durability mode for the local runtime.
+   */
+  public enum DurabilityMode {
+    /**
+     * Standard Raft log fsync on every commit (crash-safe default for persistent clusters).
+     */
+    STANDARD,
+
+    /**
+     * Enables Ratis unsafe flush for lower local write latency (default for {@code --ephemeral}
+     * clusters, where storage is discarded on shutdown).
+     */
+    RELAXED;
+
+    public static DurabilityMode fromString(String value) {
+      if (value == null) {
+        throw new IllegalArgumentException("Durability mode must not be null.");
+      }
+      String normalized = value.trim().toUpperCase(Locale.ROOT);
+      return valueOf(normalized);
+    }
+  }
+
+  /**
    * Builder for {@link LocalOzoneClusterConfig}.
    */
   public static final class Builder {
@@ -365,6 +402,7 @@ public final class LocalOzoneClusterConfig {
     private int reconPort = DEFAULT_PORT;
     private boolean reconEnabled = DEFAULT_RECON_ENABLED;
     private boolean ephemeral = DEFAULT_EPHEMERAL;
+    private DurabilityMode durabilityMode;
     private Duration startupTimeout = DEFAULT_STARTUP_TIMEOUT;
     private List<String> buckets = new ArrayList<>();
     private Path endpointFile;
@@ -460,6 +498,11 @@ public final class LocalOzoneClusterConfig {
 
     public Builder setEphemeral(boolean value) {
       ephemeral = value;
+      return this;
+    }
+
+    public Builder setDurabilityMode(DurabilityMode value) {
+      durabilityMode = value;
       return this;
     }
 
