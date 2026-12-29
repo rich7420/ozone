@@ -713,15 +713,18 @@ public class OzoneContainer {
     stopContainerScrub();
     replicationServer.stop();
     writeChannel.stop();
-    readExecutors.shutdown();
-    try {
-      readExecutors.awaitTermination(5L, TimeUnit.SECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
     readChannel.stop();
     if (readDomainSocketChannel != null) {
       readDomainSocketChannel.stop();
+    }
+    readExecutors.shutdown();
+    try {
+      if (!readExecutors.awaitTermination(5L, TimeUnit.SECONDS)) {
+        readExecutors.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      readExecutors.shutdownNow();
+      Thread.currentThread().interrupt();
     }
     if (domainSocketFactory != null) {
       domainSocketFactory.close();

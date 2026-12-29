@@ -67,7 +67,11 @@ class TestXceiverServerGrpc {
           .containsOnly(XceiverServerGrpc.CHILD_WRITE_BUFFER_WATER_MARK.toString());
     } finally {
       client.close();
+      long stopStartNanos = System.nanoTime();
       server.stop();
+      long stopMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStartNanos);
+      assertThat(stopMillis).isLessThan(1_500L);
+      assertThat(server.isStarted()).isFalse();
       executor.shutdownNow();
     }
   }

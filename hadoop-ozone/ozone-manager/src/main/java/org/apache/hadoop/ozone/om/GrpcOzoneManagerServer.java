@@ -56,6 +56,7 @@ import org.apache.ratis.thirdparty.io.netty.channel.nio.NioEventLoopGroup;
 import org.apache.ratis.thirdparty.io.netty.channel.socket.nio.NioServerSocketChannel;
 import org.apache.ratis.thirdparty.io.netty.handler.ssl.SslContextBuilder;
 import org.apache.ratis.thirdparty.io.netty.handler.ssl.SupportedCipherSuiteFilter;
+import org.apache.ratis.thirdparty.io.netty.util.concurrent.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -207,16 +208,38 @@ public class GrpcOzoneManagerServer {
   }
 
   public void stop() {
+    boolean terminated = false;
     try {
-      readExecutors.shutdown();
-      readExecutors.awaitTermination(5L, TimeUnit.SECONDS);
-      server.shutdown().awaitTermination(10L, TimeUnit.SECONDS);
-      bossEventLoopGroup.shutdownGracefully().sync();
-      workerEventLoopGroup.shutdownGracefully().sync();
+      server.shutdown();
+      terminated = server.awaitTermination(10L, TimeUnit.SECONDS);
+      if (!terminated) {
+        LOG.warn("{} did not terminate gracefully within 10s; forcing shutdown.", getClass().getSimpleName());
+        server.shutdownNow();
+        terminated = server.awaitTermination(5L, TimeUnit.SECONDS);
+      }
       LOG.info("Server {} is shutdown", getClass().getSimpleName());
     } catch (InterruptedException ex) {
       LOG.warn("{} couldn't be stopped gracefully", getClass().getSimpleName());
+      server.shutdownNow();
+      Thread.currentThread().interrupt();
     } finally {
+      readExecutors.shutdown();
+      try {
+        if (!readExecutors.awaitTermination(5L, TimeUnit.SECONDS)) {
+          readExecutors.shutdownNow();
+        }
+      } catch (InterruptedException ex) {
+        readExecutors.shutdownNow();
+        Thread.currentThread().interrupt();
+      }
+      Future<?> bossFuture = terminated
+          ? bossEventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS)
+          : bossEventLoopGroup.shutdownGracefully();
+      Future<?> workerFuture = terminated
+          ? workerEventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS)
+          : workerEventLoopGroup.shutdownGracefully();
+      bossFuture.awaitUninterruptibly(5, TimeUnit.SECONDS);
+      workerFuture.awaitUninterruptibly(5, TimeUnit.SECONDS);
       omS3gGrpcMetrics.unRegister();
     }
   }

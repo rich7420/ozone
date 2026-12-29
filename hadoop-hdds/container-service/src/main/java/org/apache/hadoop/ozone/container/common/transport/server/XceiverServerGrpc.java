@@ -239,14 +239,26 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
     metrics.unregister();
     if (isStarted) {
       isStarted = false;
+      boolean terminated = false;
       try {
         server.shutdown();
-        server.awaitTermination(5, TimeUnit.SECONDS);
-        xceiverService.shutdown();
-        eventLoopGroup.shutdownGracefully().sync();
+        terminated = server.awaitTermination(5, TimeUnit.SECONDS);
+        if (!terminated) {
+          LOG.warn("XceiverServerGrpc did not terminate gracefully within 5s; forcing shutdown.");
+          server.shutdownNow();
+          terminated = server.awaitTermination(5, TimeUnit.SECONDS);
+        }
       } catch (InterruptedException e) {
         LOG.error("failed to shutdown XceiverServerGrpc", e);
+        server.shutdownNow();
         Thread.currentThread().interrupt();
+      } finally {
+        xceiverService.shutdown();
+        if (terminated) {
+          eventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
+        } else {
+          eventLoopGroup.shutdownGracefully().awaitUninterruptibly(5, TimeUnit.SECONDS);
+        }
       }
     }
   }
