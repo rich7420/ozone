@@ -492,7 +492,12 @@ class TestOzoneLocal {
 
   private static LocalOzoneClusterConfig resolveWithFallbackDefaults(
       String... args) {
-    OzoneLocal.RunCommand command = new OzoneLocal.RunCommand();
+    OzoneLocal.RunCommand command = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return null;
+      }
+    };
     new CommandLine(command)
         .setDefaultValueProvider(new RunCommandFallbackDefaults())
         .parseArgs(args);

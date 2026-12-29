@@ -55,7 +55,7 @@ public class TestBucketNotImplemented {
   private static Stream<String> subresources() {
     return Stream.of(QueryParams.ABAC, QueryParams.ACCELERATE, QueryParams.ANALYTICS, QueryParams.CORS,
         QueryParams.DELETE, QueryParams.ENCRYPTION, QueryParams.INTELLIGENT_TIERING, QueryParams.INVENTORY,
-        QueryParams.LOCATION, QueryParams.LOGGING, QueryParams.METADATA_ANNOTATION_TABLE,
+        QueryParams.LOGGING, QueryParams.METADATA_ANNOTATION_TABLE,
         QueryParams.METADATA_CONFIGURATION, QueryParams.METADATA_INVENTORY_TABLE, QueryParams.METADATA_JOURNAL_TABLE,
         QueryParams.METADATA_TABLE, QueryParams.METRICS, QueryParams.NOTIFICATION, QueryParams.OBJECT_LOCK,
         QueryParams.OWNERSHIP_CONTROLS, QueryParams.POLICY, QueryParams.POLICY_STATUS, QueryParams.PUBLIC_ACCESS_BLOCK,
@@ -64,11 +64,11 @@ public class TestBucketNotImplemented {
   }
 
   /**
-   * Same as {@link #subresources()}, plus uploads and versions, for which only GET (ListMultipartUploads and
-   * ListObjectVersions) is implemented.
+   * Same as {@link #subresources()}, plus location, uploads and versions, for which only GET (GetBucketLocation,
+   * ListMultipartUploads and ListObjectVersions) is implemented.
    */
   private static Stream<String> putSubresources() {
-    return Stream.concat(subresources(), Stream.of(QueryParams.UPLOADS, QueryParams.VERSIONS));
+    return Stream.concat(subresources(), Stream.of(QueryParams.LOCATION, QueryParams.UPLOADS, QueryParams.VERSIONS));
   }
 
   /** Same as {@link #putSubresources()}, plus acl, for which only GET and PUT are implemented. */

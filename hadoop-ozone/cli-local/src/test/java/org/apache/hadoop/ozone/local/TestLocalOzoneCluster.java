@@ -34,11 +34,14 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_CONTAINER_RATIS_NUM_
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_DATANODE_DIR_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_BLOCK_HANDLER_COUNT_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_BLOCK_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_HANDLER_COUNT_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLER_COUNT_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
@@ -76,10 +79,17 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
@@ -261,11 +271,32 @@ class TestLocalOzoneCluster {
     // 4 GiB disk with 3.7 GiB usable succeeds under local defaults (needs > 1.5 GiB).
     LocalOzoneCluster.validateAvailableDiskSpace(tempDir, conf, 4 * oneGiB, (long) (3.7 * oneGiB));
 
-    // 1.5 GiB usable fails fast with an actionable message.
+    // 1.5 GiB usable fails fast with an actionable message on fresh storage.
     IOException error = assertThrows(IOException.class,
         () -> LocalOzoneCluster.validateAvailableDiskSpace(tempDir, conf, 4 * oneGiB, (long) (1.5 * oneGiB)));
     assertMessageContains(error, "Insufficient free disk space");
     assertMessageContains(error, OZONE_SCM_CONTAINER_SIZE);
+
+    // An already-initialized cluster is still allowed to restart when space is tight (warns only).
+    LocalOzoneCluster.validateAvailableDiskSpace(tempDir, conf, 4 * oneGiB, (long) (1.2 * oneGiB), true);
+  }
+
+  @Test
+  void blockSizeExceedingContainerSizeIsRejectedBeforeFormatDeletesDataDir() throws Exception {
+    Path dataDir = tempDir.resolve("oversized-block");
+    Path marker = writeMarker(dataDir, "keep me");
+    OzoneConfiguration seed = new OzoneConfiguration();
+    seed.set(OZONE_SCM_BLOCK_SIZE, "1536MB", "test-ozone-site.xml");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+
+    IOException error = assertPrepareFails(config, seed);
+
+    assertMessageContains(error, OZONE_SCM_BLOCK_SIZE);
+    assertMessageContains(error, OZONE_SCM_CONTAINER_SIZE);
+    assertTrue(Files.exists(marker),
+        "format ALWAYS must not delete existing data when block/container sizing is invalid");
   }
 
   @Test
@@ -292,18 +323,40 @@ class TestLocalOzoneCluster {
   }
 
   @Test
-  void executeWithinStartupTimeoutFailsImmediatelyOnExpiredBudget() {
+  void executeWithinStartupTimeoutFailsImmediatelyOnExpiredBudgetAndReportsTotalTimeout() {
     AtomicBoolean ran = new AtomicBoolean();
     IOException error = assertThrows(IOException.class,
         () -> LocalOzoneCluster.executeWithinStartupTimeout("S3 Gateway", () -> {
           ran.set(true);
           return 0;
-        }, () -> { }, Duration.ZERO));
+        }, () -> { }, Duration.ZERO, Duration.ofMinutes(2)));
 
     assertMessageContains(error, "S3 Gateway");
+    assertMessageContains(error, "PT2M");
     assertFalse(ran.get());
+  }
+
+  @Test
+  void executeWithinStartupTimeoutHandlesOverflowingDuration() throws Exception {
+    assertEquals(7, LocalOzoneCluster.executeWithinStartupTimeout("S3 Gateway", () -> 7,
+        () -> { }, Duration.ofHours(2_562_047_788_015_215L)));
+  }
+
+  @Test
+  void remainingTimeoutTracksPositiveAndExpiredBudgets() {
+    long now = System.nanoTime();
+    Duration positive = LocalOzoneCluster.remainingTimeout(now, Duration.ofSeconds(30));
+    assertTrue(positive.compareTo(Duration.ZERO) > 0 && positive.compareTo(Duration.ofSeconds(30)) <= 0);
     assertEquals(Duration.ZERO, LocalOzoneCluster.remainingTimeout(
-        System.nanoTime() - TimeUnit.SECONDS.toNanos(10), Duration.ofSeconds(1)));
+        now - TimeUnit.SECONDS.toNanos(10), Duration.ofSeconds(1)));
+  }
+
+  @Test
+  void waitForReadinessRejectsExpiredOverallDeadlineEvenWhenBlockerIsClear() {
+    TimeoutException error = assertThrows(TimeoutException.class,
+        () -> LocalOzoneCluster.waitForReadiness(() -> null, "Ozone cluster", Duration.ZERO, Duration.ofMinutes(2)));
+
+    assertMessageContains(error, "PT2M");
   }
 
   @Test
@@ -313,8 +366,11 @@ class TestLocalOzoneCluster {
     assertEquals(8, conf.getInt(OZONE_OM_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(OZONE_OM_READ_THREADPOOL_KEY, 0));
     assertEquals(4, conf.getInt(OZONE_SCM_CLIENT_HANDLER_COUNT_KEY, 0));
+    assertEquals(1, conf.getInt(OZONE_SCM_CLIENT_READ_THREADPOOL_KEY, 0));
     assertEquals(4, conf.getInt(OZONE_SCM_BLOCK_HANDLER_COUNT_KEY, 0));
+    assertEquals(1, conf.getInt(OZONE_SCM_BLOCK_READ_THREADPOOL_KEY, 0));
     assertEquals(4, conf.getInt(OZONE_SCM_DATANODE_HANDLER_COUNT_KEY, 0));
+    assertEquals(1, conf.getInt(OZONE_SCM_DATANODE_READ_THREADPOOL_KEY, 0));
     assertEquals(2, conf.getInt(HDDS_DATANODE_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(HDDS_DATANODE_READ_THREADPOOL_KEY, 0));
     assertFalse(conf.getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, true));
@@ -327,9 +383,8 @@ class TestLocalOzoneCluster {
 
     OzoneConfiguration userSeed = new OzoneConfiguration();
     userSeed.set(OZONE_OM_HANDLER_COUNT_KEY, "16", "test-ozone-site.xml");
+    // Keep default Hadoop RPC transport so setIfUnset is exercised on OZONE_OM_S3_GPRC_SERVER_ENABLED.
     userSeed.set(OZONE_OM_S3_GPRC_SERVER_ENABLED, "true", "test-ozone-site.xml");
-    userSeed.set(OZONE_OM_TRANSPORT_CLASS,
-        "org.apache.hadoop.ozone.om.protocolPB.GrpcOmTransportFactory", "test-ozone-site.xml");
 
     OzoneConfiguration userConf = prepared(userSeed);
 
@@ -565,6 +620,90 @@ class TestLocalOzoneCluster {
     LocalOzoneCluster.PreparedConfiguration second = prepare(config);
 
     assertEquals(first.getScmPort(), second.getScmPort());
+  }
+
+  @Test
+  void formatAlwaysClearsContentsWhenDataDirIsSymlink() throws Exception {
+    Path targetDir = tempDir.resolve("symlink-target");
+    Path marker = writeMarker(targetDir, "stale");
+    Path symlinkDir = Files.createSymbolicLink(tempDir.resolve("symlink-data-dir"), targetDir);
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(symlinkDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+
+    prepare(config);
+
+    assertTrue(Files.isSymbolicLink(symlinkDir));
+    assertFalse(Files.exists(marker), "format ALWAYS must clear files inside a symlinked dataDir");
+    assertTrue(Files.isDirectory(metadataDir(symlinkDir)));
+  }
+
+  @Test
+  void crossProcessLockReportsOwnerPidAndSurvivesSameJvmContender() throws Exception {
+    Path dataDir = tempDir.resolve("cross-process-lock");
+    Files.createDirectories(dataDir);
+    Path lockFile = dataDir.resolve(LocalOzoneCluster.LOCK_FILE_NAME);
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir).build();
+
+    // 1. Child JVM holds OS FileLock -> parent sees cross-process tryLock() == null and child PID.
+    Process holder = startLockSubprocess("hold", lockFile);
+    try {
+      try (BufferedReader reader = new BufferedReader(new InputStreamReader(holder.getInputStream(), UTF_8))) {
+        assertEquals("LOCKED", reader.readLine());
+      }
+      IOException error = assertPrepareFails(config);
+      assertMessageContains(error, "already in use");
+      assertMessageContains(error, "PID " + holder.pid());
+    } finally {
+      holder.destroyForcibly();
+      holder.waitFor(10, TimeUnit.SECONDS);
+    }
+
+    // 2. Parent holds lock, same-JVM contender fails without opening/closing FD -> child JVM still sees lock held.
+    try (LocalOzoneCluster owner = newCluster(config)) {
+      owner.prepareConfiguration();
+      assertPrepareFails(config);
+
+      Process probe = startLockSubprocess("probe", lockFile);
+      assertTrue(probe.waitFor(10, TimeUnit.SECONDS));
+      assertEquals(2, probe.exitValue(), "same-JVM contention must not release the OS lock for other JVMs");
+    }
+  }
+
+  private static Process startLockSubprocess(String mode, Path lockFile) throws IOException {
+    String javaBin = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+    String classpath = System.getProperty("java.class.path");
+    return new ProcessBuilder(javaBin, "-cp", classpath, LockHelperMain.class.getName(), mode, lockFile.toString())
+        .redirectErrorStream(true)
+        .start();
+  }
+
+  /** Helper main class for cross-process FileLock tests. */
+  public static final class LockHelperMain {
+    private LockHelperMain() {
+    }
+
+    public static void main(String[] args) throws Exception {
+      String mode = args[0];
+      Path lockPath = Paths.get(args[1]);
+      try (FileChannel channel = FileChannel.open(lockPath,
+          StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+        FileLock lock = channel.tryLock();
+        if (lock == null) {
+          System.exit(2);
+        }
+        if ("probe".equals(mode)) {
+          lock.release();
+          System.exit(0);
+        }
+        channel.truncate(0);
+        channel.write(ByteBuffer.wrap((ProcessHandle.current().pid() + "\n").getBytes(UTF_8)));
+        channel.force(true);
+        System.out.println("LOCKED");
+        System.out.flush();
+        Thread.sleep(TimeUnit.SECONDS.toMillis(30));
+      }
+    }
   }
 
   @Test

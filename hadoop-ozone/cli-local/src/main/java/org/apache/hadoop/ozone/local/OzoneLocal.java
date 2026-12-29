@@ -36,9 +36,7 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.ITypeConverter;
-import picocli.CommandLine.Model.CommandSpec;
 import picocli.CommandLine.Option;
-import picocli.CommandLine.Spec;
 
 /**
  * CLI entry point for local single-node Ozone.
@@ -164,9 +162,6 @@ public class OzoneLocal extends GenericCli {
       description = "Start SCM, OM, datanodes, and optional S3 Gateway and Recon in one local process")
   static class RunCommand extends AbstractSubcommand implements Callable<Void> {
 
-    @Spec
-    private CommandSpec spec;
-
     @Option(names = "--data-dir",
         defaultValue = DEFAULT_DATA_DIR_VALUE,
         description = "Persistent data directory for the local cluster")
@@ -231,7 +226,7 @@ public class OzoneLocal extends GenericCli {
         negatable = true,
         defaultValue = DEFAULT_EPHEMERAL_VALUE,
         fallbackValue = "true",
-        description = "Delete the data directory on shutdown")
+        description = "Delete the data directory on shutdown (uses a temporary directory if --data-dir is unset)")
     private boolean ephemeral;
 
     @Option(names = "--startup-timeout",
@@ -347,13 +342,17 @@ public class OzoneLocal extends GenericCli {
     }
 
     private boolean isDataDirExplicitlyConfigured() {
-      if (spec != null && spec.commandLine() != null
-          && spec.commandLine().getParseResult() != null
-          && spec.commandLine().getParseResult().hasMatchedOption("--data-dir")) {
+      if (spec() != null && spec().commandLine() != null
+          && spec().commandLine().getParseResult() != null
+          && spec().commandLine().getParseResult().hasMatchedOption("--data-dir")) {
         return true;
       }
-      String envDataDir = System.getenv(ENV_DATA_DIR);
+      String envDataDir = envValue(ENV_DATA_DIR);
       return envDataDir != null && !envDataDir.isEmpty();
+    }
+
+    String envValue(String name) {
+      return System.getenv(name);
     }
 
     private void validateStartupTimeout() {

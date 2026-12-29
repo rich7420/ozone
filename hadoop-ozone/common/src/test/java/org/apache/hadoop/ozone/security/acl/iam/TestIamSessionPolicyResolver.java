@@ -38,6 +38,7 @@ import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.DELETE_OBJECT_TAGGING;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_ACL;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_LIFECYCLE;
+import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_LOCATION;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_TAGGING;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_OBJECT;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_OBJECT_ATTRIBUTES;
@@ -87,9 +88,9 @@ public class TestIamSessionPolicyResolver {
       "GetObjectTagging", "ListMultipartUploadParts", "PutObject", "PutObjectTagging");
 
   private static final Set<String> ALL_BUCKET_ACTIONS = strSet(
-      "CreateBucket", "DeleteBucket", "GetBucketAcl", "GetBucketTagging", "GetLifecycleConfiguration", "ListBucket",
-      "ListBucketMultipartUploads", "ListBucketVersions", "PutBucketAcl", "PutBucketTagging",
-      "PutLifecycleConfiguration");
+      "CreateBucket", "DeleteBucket", "GetBucketAcl", "GetBucketLocation", "GetBucketTagging",
+      "GetLifecycleConfiguration", "ListBucket", "ListBucketMultipartUploads", "ListBucketVersions", "PutBucketAcl",
+      "PutBucketTagging", "PutLifecycleConfiguration");
 
   private static final Set<String> ALL_BUCKET_ACTIONS_WITH_LIST_ALL_MY_BUCKETS;
 
@@ -814,7 +815,7 @@ public class TestIamSessionPolicyResolver {
     // Verify s3:Get* contains Get actions
     final Set<S3Action> getActions = caseInsensitiveS3ActionMap.get("s3:get*");
     assertThat(getActions).containsOnly(
-        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
+        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_LIFECYCLE);
 
     // Verify s3:Put* contains Put actions
@@ -897,13 +898,13 @@ public class TestIamSessionPolicyResolver {
   public void testMapPolicyActionsToS3ActionsWithWildcardExpansion() {
     final Set<S3Action> result = mapPolicyActionsToS3Actions(Collections.singleton("s3:Get*"));
     assertThat(result).containsOnly(
-        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
+        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_LIFECYCLE);
 
     // Ensure it is case-insensitive
     final Set<S3Action> resultCi = mapPolicyActionsToS3Actions(Collections.singleton("s3:gET*"));
     assertThat(resultCi).containsOnly(
-        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
+        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_LIFECYCLE);
   }
 
@@ -934,7 +935,7 @@ public class TestIamSessionPolicyResolver {
   public void testMapPolicyActionsToS3ActionsDeduplicatesResults() {
     final Set<S3Action> result = mapPolicyActionsToS3Actions(strSet("s3:Get*", "s3:GetObject", "s3:GetBucketAcl"));
     assertThat(result).containsOnly(
-        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
+        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_LIFECYCLE);
   }
 
@@ -942,7 +943,7 @@ public class TestIamSessionPolicyResolver {
   public void testMapPolicyActionsToS3ActionsHandlesMultipleWildcards() {
     final Set<S3Action> result = mapPolicyActionsToS3Actions(strSet("s3:Get*", "s3:Put*"));
     assertThat(result).containsOnly(
-        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
+        GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_LIFECYCLE, PUT_OBJECT, PUT_OBJECT_TAGGING, PUT_BUCKET_ACL, PUT_BUCKET_TAGGING,
         PUT_BUCKET_LIFECYCLE);
   }
@@ -2718,7 +2719,8 @@ public class TestIamSessionPolicyResolver {
     expectedResolvedNative.add(
         new OzoneGrant(
             bucketSet, bucketAcls, strSet(
-                "GetBucketAcl", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject", "GetObjectAttributes",
+                "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject",
+                "GetObjectAttributes",
                 "GetObjectTagging")));
     // Expected for native: READ acl on prefix "" under bucket; volume READ
     expectedResolvedNative.add(
@@ -2728,7 +2730,8 @@ public class TestIamSessionPolicyResolver {
     expectedResolvedNative.add(
         new OzoneGrant(
             objSet(volume()), acls(READ), strSet(
-                "GetBucketAcl", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject", "GetObjectAttributes",
+                "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject",
+                "GetObjectAttributes",
                 "GetObjectTagging")));
     assertThat(resolvedFromNativeAuthorizer).isEqualTo(expectedResolvedNative);
 
@@ -2737,7 +2740,8 @@ public class TestIamSessionPolicyResolver {
     expectedResolvedRanger.add(
         new OzoneGrant(
             bucketSet, bucketAcls, strSet(
-                "GetBucketAcl", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject", "GetObjectAttributes",
+                "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject",
+                "GetObjectAttributes",
                 "GetObjectTagging")));
     // Expected for Ranger: READ key acl for resource type KEY with key name "*"; volume READ
     expectedResolvedRanger.add(
@@ -2746,7 +2750,8 @@ public class TestIamSessionPolicyResolver {
     expectedResolvedRanger.add(
         new OzoneGrant(
             objSet(volume()), acls(READ), strSet(
-                "GetBucketAcl", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject", "GetObjectAttributes",
+                "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetLifecycleConfiguration", "GetObject",
+                "GetObjectAttributes",
                 "GetObjectTagging")));
     assertThat(resolvedFromRangerAuthorizer).isEqualTo(expectedResolvedRanger);
   }

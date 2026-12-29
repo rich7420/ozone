@@ -49,6 +49,8 @@ public final class S3GActionIamMapper {
       return "DeleteBucket";
     case GET_ACL:
       return "GetBucketAcl";
+    case GET_BUCKET_LOCATION:
+      return "GetBucketLocation";
     case PUT_ACL:
       return "PutBucketAcl";
     case GET_BUCKET_TAGGING:

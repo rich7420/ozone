@@ -43,8 +43,4 @@ public class BucketLocationResponse {
   public String getLocationConstraint() {
     return locationConstraint;
   }
-
-  public void setLocationConstraint(String locationConstraint) {
-    this.locationConstraint = locationConstraint;
-  }
 }

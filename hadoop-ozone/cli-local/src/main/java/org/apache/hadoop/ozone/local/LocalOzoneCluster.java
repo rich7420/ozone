@@ -83,6 +83,7 @@ import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_STORE_ROCKS
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION_TYPE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE_DEFAULT;
 import static org.apache.hadoop.ozone.OzoneConsts.OZONE_RATIS_SNAPSHOT_DIR;
 import static org.apache.hadoop.ozone.common.Storage.StorageState.INITIALIZED;
 import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE;
@@ -135,8 +136,10 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -147,12 +150,14 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -294,6 +299,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
           .collect(Collectors.toSet()));
 
   private static final String[] NO_ARGS = new String[0];
+  // Tracks locked canonical data dirs in this JVM so same-JVM contenders fail without opening/closing
+  // another FD on the lock file (on POSIX, closing any FD for an inode drops all fcntl locks in the process).
+  private static final Map<Path, Long> ACTIVE_DATA_DIR_LOCKS = new ConcurrentHashMap<>();
 
   private final LocalOzoneClusterConfig config;
   private final OzoneConfiguration seedConfiguration;
@@ -307,9 +315,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private final List<HddsDatanodeService> datanodes = new ArrayList<>();
   private boolean previousMetricsMiniClusterMode;
   private boolean metricsMiniClusterModeEnabled;
+  private Path lockedCanonicalDir;
   private FileChannel dataDirLockChannel;
   private FileLock dataDirLock;
-  private boolean ownsDataDirLock;
 
   public LocalOzoneCluster(LocalOzoneClusterConfig config,
       OzoneConfiguration seedConfiguration) {
@@ -335,19 +343,19 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       Duration startupTimeout = config.getStartupTimeout();
       enableSameJvmMetricsMode();
       PreparedConfiguration prepared = prepareConfiguration();
-      validateAvailableDiskSpace(config.getDataDir(), prepared.getConfiguration());
       initializeStorage(prepared.getConfiguration());
       startScm(prepared.getConfiguration());
       // Wait for local SCM leader before starting OM so OM#getScmInfo avoids a 2s failover retry sleep.
-      waitForScmLeader(remainingTimeout(startupStartNanos, startupTimeout));
+      waitForScmLeader(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       startOm(prepared.getConfiguration());
       startDatanodes(prepared.getDatanodeConfigurations());
-      waitForClusterReadiness(remainingTimeout(startupStartNanos, startupTimeout));
+      waitForClusterReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       if (config.isReconEnabled()) {
-        startRecon(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout));
+        startRecon(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       }
       if (config.isS3gEnabled()) {
-        startS3Gateway(prepared.getConfiguration(), remainingTimeout(startupStartNanos, startupTimeout));
+        startS3Gateway(prepared.getConfiguration(),
+            remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
       }
     } catch (Exception ex) {
       // Roll back without latching closed: the caller's close() still owns the
@@ -362,13 +370,15 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       return preparedConfiguration;
     }
 
-    // Every rejection of user input, validateStorageLayout() and the port checks included, runs before
-    // prepareStorageLayout(), which deletes the data dir in format mode ALWAYS.
+    // Every rejection of user input, validateStorageLayout() and the port/disk checks included, runs before
+    // prepareStorageLayout(), which clears the data dir in format mode ALWAYS.
     requireSupportedDatanodeCount();
     validateStorageLayout();
     OzoneConfiguration conf = new OzoneConfiguration(seedConfiguration);
     configureLocalDefaults(conf);
+    validateStorageSizingConfig(conf);
 
+    acquireDataDirLock();
     PersistedPortState persistedPorts = loadPersistedPortState();
     PortAllocator portAllocator = new PortAllocator(persistedPorts.ports());
     int scmPort = configureScm(conf, persistedPorts, portAllocator);
@@ -377,8 +387,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     int reconPort = configureRecon(conf, persistedPorts, portAllocator);
     List<OzoneConfiguration> datanodeConfigurations =
         configureDatanodes(conf, persistedPorts, portAllocator);
+    validateAvailableDiskSpace(config.getDataDir(), conf, config.getFormatMode());
 
-    acquireDataDirLock();
     prepareStorageLayout();
     createServiceDirectories();
     persistedPorts.store();
@@ -453,17 +463,42 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     try {
       stopServices();
     } finally {
-      boolean shouldDeleteEphemeral = config.isEphemeral() && ownsDataDirLock;
-      releaseDataDirLock();
       // Ephemeral mode owns the data directory lifecycle only when this instance acquired the lock.
-      if (shouldDeleteEphemeral) {
-        try {
-          deleteDirectory(config.getDataDir());
-        } catch (IOException ex) {
-          LOG.warn("Failed to delete local Ozone data dir {} during shutdown.",
-              config.getDataDir(), ex);
-        }
+      if (config.isEphemeral() && dataDirLock != null) {
+        deleteEphemeralDataDir();
+      } else {
+        releaseDataDirLock();
       }
+    }
+  }
+
+  private void deleteEphemeralDataDir() {
+    Path dataDir = config.getDataDir();
+    Path parent = dataDir.getParent();
+    if (parent != null && !Files.isSymbolicLink(dataDir)) {
+      Path tombstone = parent.resolve(".ozone-local-deleting-" + UUID.randomUUID());
+      try {
+        // Detach dataDir atomically while still holding the lock so a concurrent process cannot race into it.
+        Files.move(dataDir, tombstone, StandardCopyOption.ATOMIC_MOVE);
+        releaseDataDirLock();
+        deleteDirectory(tombstone);
+        return;
+      } catch (IOException ex) {
+        LOG.debug("Falling back to in-place ephemeral cleanup for {}: {}", dataDir, ex.getMessage());
+      }
+    }
+    try {
+      clearDirectoryExcept(dataDir, lockFile());
+    } catch (IOException ex) {
+      LOG.warn("Failed to clear local Ozone data dir {} during shutdown.", dataDir, ex);
+    } finally {
+      releaseDataDirLock();
+    }
+    try {
+      Files.deleteIfExists(lockFile());
+      Files.deleteIfExists(dataDir);
+    } catch (IOException ex) {
+      LOG.warn("Failed to delete local Ozone data dir {} during shutdown.", dataDir, ex);
     }
   }
 
@@ -600,9 +635,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   /**
-   * Sets a value the local runtime requires and rejects a user-configured conflict. Set rather than
-   * {@code setIfUnset}: ozone-default.xml would otherwise win. The typed overloads compare through the
-   * accessor the services read the key with, so an equivalent spelling is not a conflict.
+   * Sets a value the local runtime requires and rejects a user-configured conflict. Unlike
+   * {@link OzoneConfiguration#setIfUnset(String, String)}, which keeps explicit user values,
+   * this fails fast on conflicting settings. The typed overloads compare through the accessor
+   * the services read the key with, so an equivalent spelling is not a conflict.
    */
   private void setLocalOverride(OzoneConfiguration conf, String key, String value)
       throws IOException {
@@ -1027,7 +1063,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private void startS3Gateway(OzoneConfiguration conf, Duration timeout) throws Exception {
+  private void startS3Gateway(OzoneConfiguration conf, Duration timeout, Duration totalTimeout) throws Exception {
     // Gateway reads the static holder; setConfiguration() keeps the first value.
     OzoneConfigurationHolder.resetConfiguration();
     OzoneConfigurationHolder.setConfiguration(new OzoneConfiguration(conf));
@@ -1038,7 +1074,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     executeWithinStartupTimeout("S3 Gateway", () -> {
       gateway.startEmbedded();
       return null;
-    }, gateway::stop, timeout);
+    }, gateway::stop, timeout, totalTimeout);
     s3Gateway = gateway;
   }
 
@@ -1052,9 +1088,16 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
    */
   static <V> V executeWithinStartupTimeout(String serviceName, Callable<V> startup,
       AutoCloseable startupCleanup, Duration timeout) throws Exception {
+    return executeWithinStartupTimeout(serviceName, startup, startupCleanup, timeout, timeout);
+  }
+
+  static <V> V executeWithinStartupTimeout(String serviceName, Callable<V> startup,
+      AutoCloseable startupCleanup, Duration timeout, Duration reportedTimeout) throws Exception {
     if (timeout.isZero() || timeout.isNegative()) {
-      throw new IOException("Local " + serviceName + " did not start within " + timeout + ".");
+      throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".");
     }
+    // Saturate instead of overflowing Duration#toMillis() on huge timeouts.
+    long timeoutNanos = TimeUnit.NANOSECONDS.convert(timeout);
     ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
       Thread thread = new Thread(runnable, "local-startup-" + serviceName);
       thread.setDaemon(true);
@@ -1062,11 +1105,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     });
     Future<V> future = executor.submit(startup);
     try {
-      return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+      return future.get(timeoutNanos, TimeUnit.NANOSECONDS);
     } catch (TimeoutException ex) {
       future.cancel(true);
       executor.submit(() -> IOUtils.close(LOG, startupCleanup));
-      throw new IOException("Local " + serviceName + " did not start within " + timeout + ".", ex);
+      throw new IOException("Local " + serviceName + " did not start within " + reportedTimeout + ".", ex);
     } catch (InterruptedException ex) {
       future.cancel(true);
       executor.submit(() -> IOUtils.close(LOG, startupCleanup));
@@ -1083,22 +1126,22 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private void startRecon(OzoneConfiguration conf, Duration timeout) throws Exception {
+  private void startRecon(OzoneConfiguration conf, Duration timeout, Duration totalTimeout) throws Exception {
     // ReconServer reads ConfigurationProvider; setConfiguration() keeps the first value.
     ConfigurationProvider.resetConfiguration();
     ConfigurationProvider.setConfiguration(new OzoneConfiguration(conf));
     ReconServer recon = new ReconServer();
     recon.getCmd().parseArgs();
-    executeWithinStartupTimeout("Recon", recon::call, recon::stop, timeout);
+    executeWithinStartupTimeout("Recon", recon::call, recon::stop, timeout, totalTimeout);
     reconServer = recon;
   }
 
-  private void waitForScmLeader(Duration timeout) throws Exception {
-    waitForReadiness(() -> scm.checkLeader() ? null : "SCM has no Ratis leader yet", "SCM", timeout);
+  private void waitForScmLeader(Duration timeout, Duration totalTimeout) throws Exception {
+    waitForReadiness(() -> scm.checkLeader() ? null : "SCM has no Ratis leader yet", "SCM", timeout, totalTimeout);
   }
 
-  private void waitForClusterReadiness(Duration timeout) throws Exception {
-    waitForReadiness(this::clusterReadinessBlocker, "Ozone cluster", timeout);
+  private void waitForClusterReadiness(Duration timeout, Duration totalTimeout) throws Exception {
+    waitForReadiness(this::clusterReadinessBlocker, "Ozone cluster", timeout, totalTimeout);
   }
 
   static Duration remainingTimeout(long startNanos, Duration totalTimeout) {
@@ -1110,24 +1153,35 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   /** {@code blocker} returns why {@code subject} is not ready yet, or null once it is. */
   static void waitForReadiness(Supplier<String> blocker, String subject, Duration timeout)
       throws InterruptedException, TimeoutException {
+    waitForReadiness(blocker, subject, timeout, timeout);
+  }
+
+  static void waitForReadiness(Supplier<String> blocker, String subject, Duration timeout, Duration reportedTimeout)
+      throws InterruptedException, TimeoutException {
     long startNanos = System.nanoTime();
     long nextLogNanos = startNanos + READINESS_LOG_INTERVAL_NANOS;
     while (true) {
       String reason = blocker.get();
       if (reason == null) {
+        if (timeout.isNegative() || (timeout.isZero() && !reportedTimeout.isZero())) {
+          throw new TimeoutException("Timed out waiting " + reportedTimeout + " for the local " + subject
+              + " to become ready.");
+        }
         return;
       }
       long now = System.nanoTime();
+      Duration elapsed = Duration.ofNanos(Math.max(0L, now - startNanos));
       // Compared as a Duration because timeout.toNanos() overflows for very long timeouts.
-      if (Duration.ofNanos(now - startNanos).compareTo(timeout) >= 0) {
-        throw new TimeoutException("Timed out waiting " + timeout + " for the local " + subject
+      if (elapsed.compareTo(timeout) >= 0) {
+        throw new TimeoutException("Timed out waiting " + reportedTimeout + " for the local " + subject
             + " to become ready: " + reason + ".");
       }
       if (now >= nextLogNanos) {
         LOG.info("Waiting for the local {} to become ready: {}.", subject, reason);
         nextLogNanos = now + READINESS_LOG_INTERVAL_NANOS;
       }
-      Thread.sleep(READINESS_POLL_INTERVAL_MILLIS);
+      long remainingMillis = TimeUnit.MILLISECONDS.convert(timeout.minus(elapsed));
+      Thread.sleep(Math.min(READINESS_POLL_INTERVAL_MILLIS, Math.max(1L, remainingMillis)));
     }
   }
 
@@ -1143,8 +1197,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       return "only " + registered + " of " + config.getDatanodes()
           + " datanodes have registered with SCM";
     }
-    // SCM refuses block allocation until it leaves safe mode (BlockManagerImpl#allocateBlock).
-    if (scm.isInSafeMode()) {
+    // SCM refuses block allocation until both SafeModeManager and SCMContext leave safe mode.
+    if (scm.isInSafeMode() || scm.getScmContext().isInSafeMode()) {
       return "SCM is still in safe mode ("
           + formatSafeModeRuleBlocker(scm.getRuleStatus()) + ")";
     }
@@ -1205,32 +1259,102 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
   }
 
-  private static void validateAvailableDiskSpace(Path dataDir, OzoneConfiguration conf) throws IOException {
-    FileStore store;
+  private static void validateStorageSizingConfig(OzoneConfiguration conf) throws IOException {
+    long containerBytes = parseStorageSizeBytes(conf, OZONE_SCM_CONTAINER_SIZE, OZONE_SCM_CONTAINER_SIZE_DEFAULT);
+    long blockBytes = parseStorageSizeBytes(conf, OZONE_SCM_BLOCK_SIZE, OZONE_SCM_BLOCK_SIZE_DEFAULT);
+    if (containerBytes <= 0) {
+      throw new IOException(OZONE_SCM_CONTAINER_SIZE + " must be positive.");
+    }
+    if (blockBytes <= 0) {
+      throw new IOException(OZONE_SCM_BLOCK_SIZE + " must be positive.");
+    }
+    if (blockBytes > containerBytes) {
+      throw new IOException(OZONE_SCM_BLOCK_SIZE + " (" + formatMiB(blockBytes) + ") exceeds "
+          + OZONE_SCM_CONTAINER_SIZE + " (" + formatMiB(containerBytes)
+          + "). Increase " + OZONE_SCM_CONTAINER_SIZE + " or lower " + OZONE_SCM_BLOCK_SIZE + ".");
+    }
+  }
+
+  private static long parseStorageSizeBytes(OzoneConfiguration conf, String key, String defaultValue)
+      throws IOException {
     try {
-      store = Files.getFileStore(dataDir);
+      return (long) conf.getStorageSize(key, defaultValue, StorageUnit.BYTES);
+    } catch (RuntimeException ex) {
+      throw new IOException("Invalid storage size for " + key + ": " + conf.get(key), ex);
+    }
+  }
+
+  private static void validateAvailableDiskSpace(Path dataDir, OzoneConfiguration conf,
+      LocalOzoneClusterConfig.FormatMode formatMode) throws IOException {
+    long totalSpace;
+    long usableSpace;
+    try {
+      FileStore store = Files.getFileStore(dataDir);
+      totalSpace = store.getTotalSpace();
+      usableSpace = store.getUsableSpace();
     } catch (IOException ex) {
       LOG.debug("Skipping free-space check for {}: {}", dataDir, ex.getMessage());
       return;
     }
-    validateAvailableDiskSpace(dataDir, conf, store.getTotalSpace(), store.getUsableSpace());
+    boolean initialized = formatMode != LocalOzoneClusterConfig.FormatMode.ALWAYS
+        && new SCMStorageConfig(conf).getState() == INITIALIZED;
+    long effectiveUsable = usableSpace;
+    if (formatMode == LocalOzoneClusterConfig.FormatMode.ALWAYS) {
+      effectiveUsable = saturatingAdd(usableSpace, directoryBytes(dataDir));
+    }
+    validateAvailableDiskSpace(dataDir, conf, totalSpace, effectiveUsable, initialized);
   }
 
   static void validateAvailableDiskSpace(Path dataDir, OzoneConfiguration conf,
       long totalSpaceBytes, long usableSpaceBytes) throws IOException {
+    validateAvailableDiskSpace(dataDir, conf, totalSpaceBytes, usableSpaceBytes, false);
+  }
+
+  static void validateAvailableDiskSpace(Path dataDir, OzoneConfiguration conf,
+      long totalSpaceBytes, long usableSpaceBytes, boolean alreadyInitialized) throws IOException {
     if (totalSpaceBytes <= 0) {
       return;
     }
-    long containerBytes = (long) conf.getStorageSize(
-        OZONE_SCM_CONTAINER_SIZE, OZONE_SCM_CONTAINER_SIZE_DEFAULT, StorageUnit.BYTES);
+    long containerBytes = parseStorageSizeBytes(conf, OZONE_SCM_CONTAINER_SIZE, OZONE_SCM_CONTAINER_SIZE_DEFAULT);
     long minFreeBytes = conf.getObject(DatanodeConfiguration.class).getMinFreeSpace(totalSpaceBytes);
-    long requiredBytes = containerBytes + minFreeBytes;
+    long requiredBytes = saturatingAdd(containerBytes, minFreeBytes);
     if (usableSpaceBytes <= requiredBytes) {
-      throw new IOException("Insufficient free disk space in " + dataDir
+      String message = "Insufficient free disk space in " + dataDir
           + ": available " + formatMiB(usableSpaceBytes)
           + ", need more than " + formatMiB(requiredBytes)
           + " (" + OZONE_SCM_CONTAINER_SIZE + " + datanode min free space). "
-          + "Free disk space or lower those settings.");
+          + "Free disk space or lower those settings.";
+      if (alreadyInitialized) {
+        LOG.warn("{} Allowing restart of initialized cluster for reads and deletes.", message);
+        return;
+      }
+      throw new IOException(message);
+    }
+  }
+
+  private static long saturatingAdd(long a, long b) {
+    try {
+      return Math.addExact(a, b);
+    } catch (ArithmeticException overflow) {
+      return Long.MAX_VALUE;
+    }
+  }
+
+  private static long directoryBytes(Path directory) {
+    if (!Files.exists(directory)) {
+      return 0L;
+    }
+    try (Stream<Path> paths = Files.walk(directory)) {
+      return paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+          .mapToLong(path -> {
+            try {
+              return Files.size(path);
+            } catch (IOException ignored) {
+              return 0L;
+            }
+          }).reduce(0L, LocalOzoneCluster::saturatingAdd);
+    } catch (IOException ignored) {
+      return 0L;
     }
   }
 
@@ -1258,52 +1382,61 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void acquireDataDirLock() throws IOException {
-    if (ownsDataDirLock) {
+    if (dataDirLock != null) {
       return;
     }
     Files.createDirectories(config.getDataDir());
-    Path lockPath = lockFile();
-    FileChannel channel = FileChannel.open(lockPath,
-        StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-    FileLock lock;
-    try {
-      lock = channel.tryLock();
-    } catch (OverlappingFileLockException ex) {
-      lock = null;
-    } catch (IOException ex) {
-      IOUtils.closeQuietly(channel);
-      throw ex;
-    }
-    if (lock == null) {
-      String owner = readLockOwner(lockPath);
-      IOUtils.closeQuietly(channel);
+    Path canonicalDir = config.getDataDir().toRealPath();
+    long currentPid = ProcessHandle.current().pid();
+    Long existingPid = ACTIVE_DATA_DIR_LOCKS.putIfAbsent(canonicalDir, currentPid);
+    if (existingPid != null) {
       throw new IOException("Local Ozone data dir " + config.getDataDir()
-          + " is already in use" + (owner.isEmpty() ? "." : " (PID " + owner + ")."));
+          + " is already in use (PID " + existingPid + ").");
     }
+    Path lockPath = lockFile();
+    FileChannel channel = null;
+    FileLock lock = null;
     try {
+      channel = FileChannel.open(lockPath,
+          StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+      try {
+        lock = channel.tryLock();
+      } catch (OverlappingFileLockException ex) {
+        lock = null;
+      }
+      if (lock == null) {
+        String owner = readLockOwner(lockPath);
+        throw new IOException("Local Ozone data dir " + config.getDataDir()
+            + " is already in use" + (owner.isEmpty() ? "." : " (PID " + owner + ")."));
+      }
       channel.truncate(0);
-      byte[] pidBytes = (ProcessHandle.current().pid() + System.lineSeparator()).getBytes(StandardCharsets.UTF_8);
+      byte[] pidBytes = (currentPid + System.lineSeparator()).getBytes(StandardCharsets.UTF_8);
       ByteBuffer buffer = ByteBuffer.wrap(pidBytes);
       while (buffer.hasRemaining()) {
         channel.write(buffer);
       }
       channel.force(true);
-    } catch (IOException ex) {
+      lockedCanonicalDir = canonicalDir;
+      dataDirLockChannel = channel;
+      dataDirLock = lock;
+    } catch (IOException | RuntimeException ex) {
       IOUtils.closeQuietly(lock, channel);
+      ACTIVE_DATA_DIR_LOCKS.remove(canonicalDir, currentPid);
       throw ex;
     }
-    dataDirLockChannel = channel;
-    dataDirLock = lock;
-    ownsDataDirLock = true;
   }
 
   private void releaseDataDirLock() {
     FileLock lock = dataDirLock;
     FileChannel channel = dataDirLockChannel;
+    Path canonicalDir = lockedCanonicalDir;
     dataDirLock = null;
     dataDirLockChannel = null;
-    ownsDataDirLock = false;
+    lockedCanonicalDir = null;
     IOUtils.close(LOG, lock, channel);
+    if (canonicalDir != null) {
+      ACTIVE_DATA_DIR_LOCKS.remove(canonicalDir);
+    }
   }
 
   private static String readLockOwner(Path lockPath) {
@@ -1444,12 +1577,11 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (!Files.exists(directory)) {
       return;
     }
-    try (Stream<Path> paths = Files.walk(directory)) {
-      Iterable<Path> deleteOrder =
-          () -> paths.sorted(Comparator.reverseOrder()).iterator();
-      for (Path path : deleteOrder) {
-        if (!path.equals(directory) && !path.equals(keepFile)) {
-          Files.deleteIfExists(path);
+    Path keepName = keepFile.getFileName();
+    try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory)) {
+      for (Path entry : entries) {
+        if (!entry.getFileName().equals(keepName)) {
+          deleteDirectory(entry);
         }
       }
     }
