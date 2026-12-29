@@ -19,7 +19,6 @@ package org.apache.hadoop.ozone.local;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -34,6 +33,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -45,7 +46,8 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
 
   private static final String EMPTY_PAYLOAD_SHA256 =
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-  private static final String SIGNED_HEADERS = "host;x-amz-content-sha256;x-amz-date";
+  private static final String EXPECTED_BUCKET_OWNER_HEADER = "x-amz-expected-bucket-owner";
+  private static final int MAX_DRAIN_BYTES = 64 * 1024;
   private static final DateTimeFormatter AMZ_DATE_FORMAT =
       DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC);
   private static final DateTimeFormatter DATE_STAMP_FORMAT =
@@ -63,36 +65,44 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
   }
 
   @Override
-  public void ensureBucket(InetSocketAddress s3Address, String bucket, Duration timeout) throws IOException {
+  public void ensureBucket(InetSocketAddress s3Address, String displayHost, String bucket, Duration timeout)
+      throws IOException {
     if (timeout.isZero() || timeout.isNegative()) {
       throw new IOException("Timed out before provisioning S3 bucket '" + bucket + "'.");
     }
     long startNanos = System.nanoTime();
-    int headStatus = sendSignedRequest(s3Address, "HEAD", bucket, remainingMillis(startNanos, timeout, bucket));
+    int headStatus = sendSignedRequest(s3Address, displayHost, "HEAD", bucket, accessKey, startNanos, timeout);
+    ensureWithinDeadline(startNanos, timeout, bucket);
     if (headStatus == HttpURLConnection.HTTP_OK) {
       return;
     }
     if (headStatus != HttpURLConnection.HTTP_NOT_FOUND) {
-      throw new IOException("Failed to check S3 bucket '" + bucket + "': HTTP " + headStatus + ".");
+      throw new IOException("Failed to verify S3 bucket '" + bucket + "' owned by '" + accessKey
+          + "': HTTP " + headStatus + ".");
     }
 
-    int putStatus = sendSignedRequest(s3Address, "PUT", bucket, remainingMillis(startNanos, timeout, bucket));
+    int putStatus = sendSignedRequest(s3Address, displayHost, "PUT", bucket, null, startNanos, timeout);
+    ensureWithinDeadline(startNanos, timeout, bucket);
     if (putStatus == HttpURLConnection.HTTP_OK) {
       return;
     }
     if (putStatus == HttpURLConnection.HTTP_CONFLICT) {
-      // Confirm the bucket exists and is accessible under our credentials after a concurrent creation race.
-      int verifyStatus = sendSignedRequest(s3Address, "HEAD", bucket, remainingMillis(startNanos, timeout, bucket));
+      // Confirm the bucket exists and is owned by our access key after a concurrent creation race.
+      int verifyStatus = sendSignedRequest(s3Address, displayHost, "HEAD", bucket, accessKey, startNanos, timeout);
+      ensureWithinDeadline(startNanos, timeout, bucket);
       if (verifyStatus == HttpURLConnection.HTTP_OK) {
         return;
       }
+      throw new IOException("S3 bucket '" + bucket + "' already exists (HTTP 409), "
+          + "and ownership verification for '" + accessKey + "' failed with HTTP " + verifyStatus + ".");
     }
     throw new IOException("Failed to create S3 bucket '" + bucket + "': HTTP " + putStatus + ".");
   }
 
-  private int sendSignedRequest(InetSocketAddress s3Address, String method, String bucket, int timeoutMillis)
-      throws IOException {
-    String urlHost = formatUrlHost(resolveTargetAddress(s3Address));
+  private int sendSignedRequest(InetSocketAddress s3Address, String displayHost, String method, String bucket,
+      String expectedOwner, long startNanos, Duration timeout) throws IOException {
+    int timeoutMillis = remainingMillis(startNanos, timeout, bucket);
+    String urlHost = resolveRequestHost(s3Address, displayHost);
     int port = s3Address.getPort();
     String hostHeader = port == 80 ? urlHost : urlHost + ":" + port;
     String canonicalUri = "/" + bucket;
@@ -101,7 +111,8 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
     Instant now = Instant.now();
     String amzDate = AMZ_DATE_FORMAT.format(now);
     String dateStamp = DATE_STAMP_FORMAT.format(now);
-    String authorization = buildAuthorizationHeader(method, canonicalUri, hostHeader, amzDate, dateStamp);
+    String authorization = buildAuthorizationHeader(method, canonicalUri, hostHeader, amzDate, dateStamp,
+        expectedOwner);
 
     HttpURLConnection connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
     try {
@@ -111,6 +122,9 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
       connection.setRequestMethod(method);
       connection.setRequestProperty("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256);
       connection.setRequestProperty("x-amz-date", amzDate);
+      if (expectedOwner != null) {
+        connection.setRequestProperty(EXPECTED_BUCKET_OWNER_HEADER, expectedOwner);
+      }
       connection.setRequestProperty("Authorization", authorization);
       if ("PUT".equals(method)) {
         connection.setDoOutput(true);
@@ -118,7 +132,8 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
         connection.getOutputStream().close();
       }
       int status = connection.getResponseCode();
-      drainQuietly(status >= 400 ? connection.getErrorStream() : connection.getInputStream());
+      drainBounded(status >= 400 ? connection.getErrorStream() : connection.getInputStream(),
+          startNanos, timeout, bucket);
       return status;
     } finally {
       connection.disconnect();
@@ -126,15 +141,29 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
   }
 
   String buildAuthorizationHeader(String method, String canonicalUri, String hostHeader,
-      String amzDate, String dateStamp) throws IOException {
-    String canonicalHeaders = "host:" + hostHeader + "\n"
-        + "x-amz-content-sha256:" + EMPTY_PAYLOAD_SHA256 + "\n"
-        + "x-amz-date:" + amzDate + "\n";
+      String amzDate, String dateStamp, String expectedOwner) throws IOException {
+    Map<String, String> headers = new TreeMap<>();
+    headers.put("host", hostHeader);
+    headers.put("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256);
+    headers.put("x-amz-date", amzDate);
+    if (expectedOwner != null) {
+      headers.put(EXPECTED_BUCKET_OWNER_HEADER, expectedOwner);
+    }
+    StringBuilder canonicalHeaders = new StringBuilder();
+    StringBuilder signedHeaders = new StringBuilder();
+    for (Map.Entry<String, String> entry : headers.entrySet()) {
+      canonicalHeaders.append(entry.getKey()).append(':').append(entry.getValue()).append('\n');
+      if (signedHeaders.length() > 0) {
+        signedHeaders.append(';');
+      }
+      signedHeaders.append(entry.getKey());
+    }
+
     String canonicalRequest = method + "\n"
         + canonicalUri + "\n"
         + "\n"
         + canonicalHeaders + "\n"
-        + SIGNED_HEADERS + "\n"
+        + signedHeaders + "\n"
         + EMPTY_PAYLOAD_SHA256;
 
     String credentialScope = dateStamp + "/" + region + "/s3/aws4_request";
@@ -147,11 +176,50 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
       byte[] signingKey = deriveSigningKey(secretKey, dateStamp, region, "s3");
       String signature = hex(hmacSha256(signingKey, stringToSign));
       return "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + credentialScope
-          + ", SignedHeaders=" + SIGNED_HEADERS
+          + ", SignedHeaders=" + signedHeaders
           + ", Signature=" + signature;
     } catch (GeneralSecurityException ex) {
       throw new IOException("Failed to sign local S3 request.", ex);
     }
+  }
+
+  static String resolveRequestHost(InetSocketAddress bound, String displayHost) throws IOException {
+    InetAddress boundAddress = bound.getAddress();
+    if (displayHost != null && !displayHost.isEmpty()
+        && !LocalOzoneClusterConfig.WILDCARD_HOST.equals(displayHost)
+        && !"::".equals(displayHost)
+        && resolvesToCompatibleAddress(displayHost, boundAddress)) {
+      return formatDisplayHostForUrl(displayHost);
+    }
+    return formatUrlHost(resolveTargetAddress(bound));
+  }
+
+  private static boolean resolvesToCompatibleAddress(String host, InetAddress boundAddress) {
+    if (boundAddress == null) {
+      return true;
+    }
+    try {
+      for (InetAddress candidate : InetAddress.getAllByName(host)) {
+        if (boundAddress.isAnyLocalAddress()) {
+          if (candidate.isLoopbackAddress()
+              && (boundAddress instanceof Inet6Address) == (candidate instanceof Inet6Address)) {
+            return true;
+          }
+        } else if (boundAddress.equals(candidate)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (IOException ex) {
+      return false;
+    }
+  }
+
+  private static String formatDisplayHostForUrl(String host) {
+    if (host.indexOf(':') >= 0 && !host.startsWith("[")) {
+      return "[" + host + "]";
+    }
+    return host;
   }
 
   static InetAddress resolveTargetAddress(InetSocketAddress bound) throws IOException {
@@ -178,6 +246,13 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
       return "[" + host + "]";
     }
     return host;
+  }
+
+  private static void ensureWithinDeadline(long startNanos, Duration timeout, String bucket) throws IOException {
+    Duration remaining = LocalOzoneCluster.remainingTimeout(startNanos, timeout);
+    if (remaining.isZero() || remaining.isNegative()) {
+      throw new IOException("Timed out provisioning S3 bucket '" + bucket + "'.");
+    }
   }
 
   private static int remainingMillis(long startNanos, Duration timeout, String bucket) throws IOException {
@@ -218,14 +293,22 @@ final class LocalS3BucketProvisioner implements LocalOzoneCluster.BucketProvisio
     return new String(chars);
   }
 
-  private static void drainQuietly(InputStream stream) {
+  private static void drainBounded(InputStream stream, long startNanos, Duration timeout, String bucket)
+      throws IOException {
     if (stream == null) {
       return;
     }
+    byte[] buffer = new byte[1024];
+    int totalRead = 0;
     try (InputStream in = stream) {
-      in.transferTo(OutputStream.nullOutputStream());
-    } catch (IOException ignored) {
-      // Ignore cleanup errors after status code has been read.
+      while (totalRead < MAX_DRAIN_BYTES) {
+        ensureWithinDeadline(startNanos, timeout, bucket);
+        int read = in.read(buffer, 0, Math.min(buffer.length, MAX_DRAIN_BYTES - totalRead));
+        if (read < 0) {
+          return;
+        }
+        totalRead += read;
+      }
     }
   }
 }

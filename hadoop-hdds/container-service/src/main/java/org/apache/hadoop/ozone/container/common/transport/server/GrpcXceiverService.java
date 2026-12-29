@@ -21,6 +21,9 @@ import static org.apache.hadoop.hdds.protocol.datanode.proto.XceiverClientProtoc
 
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -60,6 +63,8 @@ public class GrpcXceiverService extends
   // This timer closes the file of any stream idle for longer than the timeout; the next request reopens it.
   private final long streamReadFileIdleTimeoutNanos;
   private final ScheduledExecutorService idleFileCloser;
+  private final AtomicBoolean shutdown = new AtomicBoolean(false);
+  private final Set<Runnable> activeStreamClosers = ConcurrentHashMap.newKeySet();
   private final ZeroCopyMessageMarshaller<ContainerCommandRequestProto>
       zeroCopyMessageMarshaller = new ZeroCopyMessageMarshaller<>(
           ContainerCommandRequestProto.getDefaultInstance());
@@ -73,7 +78,11 @@ public class GrpcXceiverService extends
   }
 
   public void shutdown() {
+    shutdown.set(true);
     idleFileCloser.shutdownNow();
+    for (Runnable closer : new ArrayList<>(activeStreamClosers)) {
+      closer.run();
+    }
   }
 
   /**
@@ -124,9 +133,18 @@ public class GrpcXceiverService extends
       private final ReentrantLock requestLock = new ReentrantLock();
       private volatile long lastRequestNanos;
       private volatile ScheduledFuture<?> idleFileCheck;
+      private final Runnable closeOnShutdown = this::closeIfNotInFlight;
+
+      {
+        activeStreamClosers.add(closeOnShutdown);
+        if (shutdown.get()) {
+          closeOnShutdown.run();
+        }
+      }
 
       boolean close() {
         if (isClosed.compareAndSet(false, true)) {
+          activeStreamClosers.remove(closeOnShutdown);
           final ScheduledFuture<?> check = idleFileCheck;
           if (check != null) {
             check.cancel(false);
@@ -135,6 +153,16 @@ public class GrpcXceiverService extends
           return true;
         }
         return false;
+      }
+
+      private void closeIfNotInFlight() {
+        if (requestLock.tryLock()) {
+          try {
+            close();
+          } finally {
+            requestLock.unlock();
+          }
+        }
       }
 
       private void scheduleIdleFileCheck(long delayNanos) {
@@ -178,7 +206,7 @@ public class GrpcXceiverService extends
 
         requestLock.lock();
         try {
-          if (Context.current().isCancelled()) {
+          if (isClosed.get() || shutdown.get() || Context.current().isCancelled()) {
             // The client deadline expired, or the call was cancelled, while the request waited for a thread.
             // Nobody waits for the response, so do not spend disk I/O on it.
             LOG.debug("Skip {} of a cancelled call", request.getCmdType());
@@ -201,7 +229,9 @@ public class GrpcXceiverService extends
             context.release();
           }
           lastRequestNanos = System.nanoTime();
-          if (!isClosed.get() && readBlockContext.getBlockFile().isOpen() && idleFileCheck == null) {
+          if (shutdown.get()) {
+            close();
+          } else if (!isClosed.get() && readBlockContext.getBlockFile().isOpen() && idleFileCheck == null) {
             scheduleIdleFileCheck(streamReadFileIdleTimeoutNanos);
           }
           requestLock.unlock();

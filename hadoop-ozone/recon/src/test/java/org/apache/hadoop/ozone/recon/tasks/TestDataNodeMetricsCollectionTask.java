@@ -17,14 +17,18 @@
 
 package org.apache.hadoop.ozone.recon.tasks;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import org.apache.hadoop.hdds.protocol.DatanodeDetails;
 import org.apache.hadoop.hdds.protocol.DatanodeDetails.Port.Name;
 import org.apache.hadoop.hdds.scm.node.DatanodeInfo;
 import org.apache.hadoop.ozone.recon.MetricsServiceProviderFactory;
+import org.apache.hadoop.ozone.recon.api.types.DatanodePendingDeletionMetrics;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -49,5 +53,22 @@ class TestDataNodeMetricsCollectionTask {
     new DataNodeMetricsCollectionTask(datanode, httpsEnabled, factory);
 
     verify(factory).getJmxMetricsServiceProvider(expectedUrl);
+  }
+
+  @Test
+  void testMissingHttpPortReturnsUnavailableMetrics() {
+    DatanodeInfo datanode = mock(DatanodeInfo.class);
+    when(datanode.getHostName()).thenReturn("dn1.example.com");
+    when(datanode.getUuidString()).thenReturn("dn-uuid");
+    when(datanode.getPort(Name.HTTP)).thenReturn(null);
+    MetricsServiceProviderFactory factory = mock(MetricsServiceProviderFactory.class);
+
+    DataNodeMetricsCollectionTask task = new DataNodeMetricsCollectionTask(datanode, false, factory);
+    DatanodePendingDeletionMetrics metrics = task.call();
+
+    verifyNoInteractions(factory);
+    assertEquals("dn1.example.com", metrics.getHostName());
+    assertEquals("dn-uuid", metrics.getDatanodeUuid());
+    assertEquals(-1L, metrics.getPendingBlockSize());
   }
 }

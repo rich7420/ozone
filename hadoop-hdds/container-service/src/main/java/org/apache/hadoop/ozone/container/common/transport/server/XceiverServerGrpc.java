@@ -240,6 +240,7 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
     if (isStarted) {
       isStarted = false;
       boolean terminated = false;
+      boolean interrupted = false;
       try {
         server.shutdown();
         terminated = server.awaitTermination(5, TimeUnit.SECONDS);
@@ -250,14 +251,17 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
         }
       } catch (InterruptedException e) {
         LOG.error("failed to shutdown XceiverServerGrpc", e);
+        interrupted = true;
         server.shutdownNow();
-        Thread.currentThread().interrupt();
       } finally {
         xceiverService.shutdown();
         if (terminated) {
           eventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
         } else {
           eventLoopGroup.shutdownGracefully().awaitUninterruptibly(5, TimeUnit.SECONDS);
+        }
+        if (interrupted) {
+          Thread.currentThread().interrupt();
         }
       }
     }

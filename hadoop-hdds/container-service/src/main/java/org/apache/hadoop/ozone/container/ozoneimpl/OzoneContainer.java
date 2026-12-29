@@ -718,13 +718,24 @@ public class OzoneContainer {
       readDomainSocketChannel.stop();
     }
     readExecutors.shutdown();
+    boolean interrupted = Thread.interrupted();
     try {
       if (!readExecutors.awaitTermination(5L, TimeUnit.SECONDS)) {
         readExecutors.shutdownNow();
+        readExecutors.awaitTermination(2L, TimeUnit.SECONDS);
       }
     } catch (InterruptedException e) {
+      interrupted = true;
       readExecutors.shutdownNow();
-      Thread.currentThread().interrupt();
+      try {
+        readExecutors.awaitTermination(2L, TimeUnit.SECONDS);
+      } catch (InterruptedException ignored) {
+        // Restore interrupt status in finally.
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
     if (domainSocketFactory != null) {
       domainSocketFactory.close();

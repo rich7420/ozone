@@ -58,22 +58,26 @@ class TestXceiverServerGrpc {
     XceiverServerGrpc server = new XceiverServerGrpc(pipeline.getFirstNode(), conf, executor, dispatcher, null);
     server.start();
     XceiverClientGrpc client = new XceiverClientGrpc(pipeline, conf);
+    long stopMillis;
     try {
-      client.connect();
-      client.sendCommand(ContainerTestHelper.getCreateContainerRequest(ContainerTestHelper.getTestContainerID(),
-          pipeline));
-      assertThat(connectionWaterMarks(server.getIPCPort()))
-          .hasSize(1)
-          .containsOnly(XceiverServerGrpc.CHILD_WRITE_BUFFER_WATER_MARK.toString());
+      try {
+        client.connect();
+        client.sendCommand(ContainerTestHelper.getCreateContainerRequest(ContainerTestHelper.getTestContainerID(),
+            pipeline));
+        assertThat(connectionWaterMarks(server.getIPCPort()))
+            .hasSize(1)
+            .containsOnly(XceiverServerGrpc.CHILD_WRITE_BUFFER_WATER_MARK.toString());
+      } finally {
+        client.close();
+        long stopStartNanos = System.nanoTime();
+        server.stop();
+        stopMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStartNanos);
+      }
     } finally {
-      client.close();
-      long stopStartNanos = System.nanoTime();
-      server.stop();
-      long stopMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStartNanos);
-      assertThat(stopMillis).isLessThan(1_500L);
-      assertThat(server.isStarted()).isFalse();
       executor.shutdownNow();
     }
+    assertThat(stopMillis).isLessThan(1_500L);
+    assertThat(server.isStarted()).isFalse();
   }
 
   /**

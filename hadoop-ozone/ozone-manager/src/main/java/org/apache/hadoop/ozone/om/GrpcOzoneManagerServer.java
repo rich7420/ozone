@@ -209,6 +209,7 @@ public class GrpcOzoneManagerServer {
 
   public void stop() {
     boolean terminated = false;
+    boolean interrupted = false;
     try {
       server.shutdown();
       terminated = server.awaitTermination(10L, TimeUnit.SECONDS);
@@ -220,17 +221,23 @@ public class GrpcOzoneManagerServer {
       LOG.info("Server {} is shutdown", getClass().getSimpleName());
     } catch (InterruptedException ex) {
       LOG.warn("{} couldn't be stopped gracefully", getClass().getSimpleName());
+      interrupted = true;
       server.shutdownNow();
-      Thread.currentThread().interrupt();
     } finally {
       readExecutors.shutdown();
       try {
         if (!readExecutors.awaitTermination(5L, TimeUnit.SECONDS)) {
           readExecutors.shutdownNow();
+          readExecutors.awaitTermination(2L, TimeUnit.SECONDS);
         }
       } catch (InterruptedException ex) {
+        interrupted = true;
         readExecutors.shutdownNow();
-        Thread.currentThread().interrupt();
+        try {
+          readExecutors.awaitTermination(2L, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+          // Restore interrupt status after cleanup completes.
+        }
       }
       Future<?> bossFuture = terminated
           ? bossEventLoopGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS)
@@ -241,6 +248,9 @@ public class GrpcOzoneManagerServer {
       bossFuture.awaitUninterruptibly(5, TimeUnit.SECONDS);
       workerFuture.awaitUninterruptibly(5, TimeUnit.SECONDS);
       omS3gGrpcMetrics.unRegister();
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 

@@ -19,8 +19,10 @@ package org.apache.hadoop.ozone.local;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URI;
@@ -173,6 +175,10 @@ class TestLocalOzoneS3 {
             .expectedBucketOwner(LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY));
         client.putObject(b -> b.bucket("app-data").key("persisted.txt"), RequestBody.fromString("kept"));
       }
+      // Create a bucket owned by a different access key to test owner mismatch rejection on restart.
+      try (S3Client otherClient = s3Client(cluster.getS3Endpoint(), "otheruser", "othersecret")) {
+        otherClient.createBucket(b -> b.bucket("foreign-bucket"));
+      }
     }
 
     // Warm restart: existing bucket is skipped idempotently and new bucket is created.
@@ -192,6 +198,15 @@ class TestLocalOzoneS3 {
         assertEquals("kept",
             client.getObjectAsBytes(b -> b.bucket("app-data").key("persisted.txt")).asUtf8String());
       }
+    }
+
+    // Restart requesting a bucket owned by another access key fails ownership verification (HTTP 403).
+    LocalOzoneClusterConfig mismatchConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .addBucket("foreign-bucket")
+        .build();
+    try (LocalOzoneCluster mismatched = new LocalOzoneCluster(mismatchConfig, conf)) {
+      IOException ownerError = assertThrows(IOException.class, mismatched::start);
+      assertTrue(ownerError.getMessage().contains("HTTP 403"), ownerError.getMessage());
     }
   }
 }

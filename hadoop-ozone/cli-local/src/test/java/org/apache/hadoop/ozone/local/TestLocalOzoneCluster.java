@@ -114,7 +114,9 @@ import org.apache.hadoop.hdds.client.ReplicationFactor;
 import org.apache.hadoop.hdds.client.ReplicationType;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.protocol.proto.StorageContainerLocationProtocolProtos.SafeModeRuleStatusProto;
+import org.apache.hadoop.hdds.scm.ha.RatisUtil;
 import org.apache.hadoop.hdds.server.http.HttpConfig;
+import org.apache.ratis.conf.RaftProperties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -300,16 +302,46 @@ class TestLocalOzoneCluster {
     IOException aliasError = assertPrepareFails(aliasConfig);
     assertMessageContains(aliasError, "must not be inside");
     assertTrue(Files.exists(marker));
+
+    Path fileAncestor = tempDir.resolve("not-a-dir.txt");
+    Files.writeString(fileAncestor, "content", UTF_8);
+    LocalOzoneClusterConfig fileAncestorConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setEndpointFile(fileAncestor.resolve("missing/endpoints.env"))
+        .build();
+    IOException ancestorError = assertPrepareFails(fileAncestorConfig);
+    assertMessageContains(ancestorError, "is not a directory");
+    assertTrue(Files.exists(marker));
+
+    Path danglingLink = Files.createSymbolicLink(tempDir.resolve("dangling-link"),
+        dataDir.resolve("nonexistent-subdir"));
+    LocalOzoneClusterConfig danglingConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setEndpointFile(danglingLink.resolve("endpoints.env"))
+        .build();
+    IOException danglingError = assertPrepareFails(danglingConfig);
+    assertMessageContains(danglingError, "dangling symbolic link");
+    assertTrue(Files.exists(marker));
   }
 
   @Test
   void localS3BucketProvisionerSignsAndResolvesAddressesDeterministically() throws Exception {
     LocalS3BucketProvisioner provisioner = new LocalS3BucketProvisioner("admin", "admin123", "us-east-1");
-    String auth = provisioner.buildAuthorizationHeader(
-        "PUT", "/app-data", "127.0.0.1:9878", "20261229T120000Z", "20261229");
+    String putAuth = provisioner.buildAuthorizationHeader(
+        "PUT", "/app-data", "127.0.0.1:9878", "20261229T120000Z", "20261229", null);
     assertEquals("AWS4-HMAC-SHA256 Credential=admin/20261229/us-east-1/s3/aws4_request, "
         + "SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
-        + "Signature=831d08a0f19c8eb893ecbb2b5429ad2dbd9a7c619fbbe2402258f131e87fef87", auth);
+        + "Signature=831d08a0f19c8eb893ecbb2b5429ad2dbd9a7c619fbbe2402258f131e87fef87", putAuth);
+
+    String headAuth = provisioner.buildAuthorizationHeader(
+        "HEAD", "/app-data", "localhost:9878", "20261229T120000Z", "20261229", "admin");
+    assertEquals("AWS4-HMAC-SHA256 Credential=admin/20261229/us-east-1/s3/aws4_request, "
+        + "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-expected-bucket-owner, "
+        + "Signature=b69ab1cf456badb102d3ed4db212af59ce15386cdd9d216f4cb9c51ac9e2e4bd", headAuth);
+
+    InetSocketAddress loopbackV4 = new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 9878);
+    assertEquals("localhost", LocalS3BucketProvisioner.resolveRequestHost(loopbackV4, "localhost"));
+    assertEquals("127.0.0.1", LocalS3BucketProvisioner.resolveRequestHost(loopbackV4, "0.0.0.0"));
 
     InetAddress wildcardV4 = LocalS3BucketProvisioner.resolveTargetAddress(
         new InetSocketAddress(InetAddress.getByAddress(new byte[] {0, 0, 0, 0}), 9878));
@@ -450,18 +482,36 @@ class TestLocalOzoneCluster {
   }
 
   @Test
-  void prepareConfigurationDoesNotMixPartialUserOmFirstElectionOverrideWithLocalDefault() throws Exception {
-    OzoneConfiguration minOnlySeed = new OzoneConfiguration();
-    minOnlySeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, "400ms", "test-ozone-site.xml");
-    OzoneConfiguration minOnlyConf = prepared(minOnlySeed);
-    assertEquals("400ms", minOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
-    assertNull(minOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
+  void prepareConfigurationHandlesPartialFirstElectionOverridesAndRejectsInvertedRanges() throws Exception {
+    OzoneConfiguration scmMinOnlySeed = new OzoneConfiguration();
+    scmMinOnlySeed.set(LocalOzoneCluster.SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY, "500ms", "test-ozone-site.xml");
+    OzoneConfiguration scmMinOnlyConf = prepared(scmMinOnlySeed);
+    RaftProperties scmProps = RatisUtil.newRaftProperties(scmMinOnlyConf);
+    assertEquals("500ms", scmProps.get("raft.server.rpc.first-election.timeout.min"));
+    assertEquals("1200ms", scmProps.get("raft.server.rpc.first-election.timeout.max"));
 
-    OzoneConfiguration maxOnlySeed = new OzoneConfiguration();
-    maxOnlySeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY, "500ms", "test-ozone-site.xml");
-    OzoneConfiguration maxOnlyConf = prepared(maxOnlySeed);
-    assertNull(maxOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
-    assertEquals("500ms", maxOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
+    OzoneConfiguration omMinOnlySeed = new OzoneConfiguration();
+    omMinOnlySeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, "400ms", "test-ozone-site.xml");
+    OzoneConfiguration omMinOnlyConf = prepared(omMinOnlySeed);
+    assertEquals("400ms", omMinOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MIN_KEY));
+    assertNull(omMinOnlyConf.get(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY));
+
+    Path dataDir = tempDir.resolve("inverted-om-election");
+    Path marker = writeMarker(dataDir, "keep me");
+    OzoneConfiguration invertedOmSeed = new OzoneConfiguration();
+    invertedOmSeed.set(LocalOzoneCluster.OM_FIRST_ELECTION_TIMEOUT_MAX_KEY, "500ms", "test-ozone-site.xml");
+    LocalOzoneClusterConfig formatAlways = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+    IOException omError = assertPrepareFails(formatAlways, invertedOmSeed);
+    assertMessageContains(omError, "OM Ratis first-election timeout range");
+    assertTrue(Files.exists(marker), "format ALWAYS must not delete data dir on inverted Ratis range");
+
+    OzoneConfiguration invertedScmSeed = new OzoneConfiguration();
+    invertedScmSeed.set(LocalOzoneCluster.SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY, "1500ms", "test-ozone-site.xml");
+    IOException scmError = assertPrepareFails(formatAlways, invertedScmSeed);
+    assertMessageContains(scmError, "SCM Ratis first-election timeout range");
+    assertTrue(Files.exists(marker));
   }
 
   @Test

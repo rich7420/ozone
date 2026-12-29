@@ -36,7 +36,6 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
 import java.util.Arrays;
@@ -363,8 +362,20 @@ class TestOzoneLocal {
   void resolveConfigRejectsInvalidBucketAndEndpointFileOptions() {
     assertConfigError("--bucket", "", "must not be empty");
     assertConfigError("--bucket", "app-data,,logs", "must not be empty");
+    assertConfigError("--bucket", "app-data,", "must not be empty");
     assertConfigError("--bucket", "Bad_Bucket", "Invalid bucket name");
     assertConfigError("--endpoint-file", "", "must not be empty");
+
+    OzoneLocal.RunCommand trailingEnvCommand = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_BUCKETS.equals(name) ? "app-data," : null;
+      }
+    };
+    new CommandLine(trailingEnvCommand).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    IllegalArgumentException envError = assertThrows(IllegalArgumentException.class,
+        trailingEnvCommand::resolveConfig);
+    assertTrue(envError.getMessage().contains("must not be empty"), envError.getMessage());
 
     OzoneLocal.RunCommand noS3g = new OzoneLocal.RunCommand();
     new CommandLine(noS3g).parseArgs("--no-s3g", "--bucket", "app-data");
@@ -429,16 +440,18 @@ class TestOzoneLocal {
     LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(tempDir.resolve("data"))
         .setEndpointFile(endpointFile)
         .build();
-    try (OzoneLocal.PublishedEndpointFile published = new OzoneLocal.PublishedEndpointFile(endpointFile)) {
-      published.publish(runtime, config);
+    try (OzoneLocal.PublishedEndpointFile first = new OzoneLocal.PublishedEndpointFile(endpointFile)) {
+      first.publish(runtime, config);
       assertTrue(Files.exists(endpointFile));
-      // Simulate another run atomically replacing the endpoint file with a new inode.
-      Path replacement = tempDir.resolve("other.tmp");
-      Files.writeString(replacement, "OTHER=1\n", UTF_8);
-      Files.move(replacement, endpointFile, StandardCopyOption.REPLACE_EXISTING);
+      try (OzoneLocal.PublishedEndpointFile second = new OzoneLocal.PublishedEndpointFile(endpointFile)) {
+        StubRuntime replacementRuntime = new StubRuntime("127.0.0.1", 9960, 9962, "http://127.0.0.1:9978");
+        second.publish(replacementRuntime, config);
+        first.close();
+        assertTrue(Files.exists(endpointFile), "closing first must not delete a file replaced by second");
+        assertTrue(Files.readString(endpointFile, UTF_8).contains("S3_ENDPOINT=http://127.0.0.1:9978\n"));
+      }
+      assertFalse(Files.exists(endpointFile), "closing second must delete the file it published");
     }
-    assertTrue(Files.exists(endpointFile), "closing must not delete a file replaced by another process");
-    assertEquals("OTHER=1\n", Files.readString(endpointFile, UTF_8));
   }
 
   @Test

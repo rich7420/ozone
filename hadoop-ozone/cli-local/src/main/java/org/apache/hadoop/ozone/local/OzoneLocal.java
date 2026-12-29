@@ -18,6 +18,8 @@
 package org.apache.hadoop.ozone.local;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -27,6 +29,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
@@ -36,8 +39,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 import org.apache.hadoop.hdds.HddsUtils;
 import org.apache.hadoop.hdds.cli.AbstractSubcommand;
@@ -255,7 +260,6 @@ public class OzoneLocal extends GenericCli {
     private Duration startupTimeout;
 
     @Option(names = "--bucket",
-        split = ",",
         description = "Create an S3 bucket on startup (repeatable or comma-separated; defaults to "
             + ENV_BUCKETS + ")")
     private List<String> buckets;
@@ -392,34 +396,35 @@ public class OzoneLocal extends GenericCli {
 
     private List<String> resolveBuckets() {
       boolean cliSpecified = isOptionMatched("--bucket");
-      List<String> rawValues;
+      List<String> rawEntries;
       String source;
       if (cliSpecified) {
-        rawValues = buckets == null ? Collections.emptyList() : buckets;
+        rawEntries = buckets == null ? Collections.emptyList() : buckets;
         source = "--bucket";
       } else {
         String envBuckets = envValue(ENV_BUCKETS);
         if (envBuckets == null || envBuckets.isEmpty()) {
           return Collections.emptyList();
         }
-        String[] parts = envBuckets.split(",", -1);
-        rawValues = new ArrayList<>(parts.length);
-        Collections.addAll(rawValues, parts);
+        rawEntries = Collections.singletonList(envBuckets);
         source = ENV_BUCKETS;
       }
-      List<String> validated = new ArrayList<>(rawValues.size());
-      for (String raw : rawValues) {
-        String trimmed = raw == null ? "" : raw.trim();
-        if (trimmed.isEmpty()) {
-          throw new IllegalArgumentException("Bucket name for " + source + " must not be empty.");
+      List<String> validated = new ArrayList<>();
+      for (String entry : rawEntries) {
+        String rawEntry = entry == null ? "" : entry;
+        for (String part : rawEntry.split(",", -1)) {
+          String trimmed = part.trim();
+          if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("Bucket name for " + source + " must not be empty.");
+          }
+          try {
+            OmUtils.validateBucketName(trimmed, true);
+          } catch (OMException ex) {
+            throw new IllegalArgumentException("Invalid bucket name '" + trimmed + "' for " + source
+                + ": " + ex.getMessage(), ex);
+          }
+          validated.add(trimmed);
         }
-        try {
-          OmUtils.validateBucketName(trimmed, true);
-        } catch (OMException ex) {
-          throw new IllegalArgumentException("Invalid bucket name '" + trimmed + "' for " + source
-              + ": " + ex.getMessage(), ex);
-        }
-        validated.add(trimmed);
       }
       return validated;
     }
@@ -536,8 +541,11 @@ public class OzoneLocal extends GenericCli {
   static final class PublishedEndpointFile implements AutoCloseable {
 
     private static final Pattern SAFE_UNQUOTED_VALUE = Pattern.compile("^[A-Za-z0-9_./:@-]+$");
+    private static final ConcurrentHashMap<Path, ReentrantLock> JVM_ENDPOINT_LOCKS = new ConcurrentHashMap<>();
 
     private final Path path;
+    private Path publishedPath;
+    private Path lockFile;
     private Object publishedFileKey;
     private boolean published;
     private boolean closed;
@@ -550,58 +558,95 @@ public class OzoneLocal extends GenericCli {
       if (path == null || closed) {
         return;
       }
-      if (Files.isSymbolicLink(path)) {
-        throw new IOException("Endpoint file path " + path + " must not be a symbolic link.");
-      }
-      if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && Files.isDirectory(path)) {
-        throw new IOException("Endpoint file path " + path + " is a directory.");
-      }
+      LocalOzoneCluster.validateEndpointFilePath(path, config.getDataDir());
       Path parent = path.getParent();
       if (parent != null) {
         Files.createDirectories(parent);
       }
+      Path canonicalParent = parent != null ? parent.toRealPath() : Paths.get("").toRealPath();
+      Path canonicalTarget = canonicalParent.resolve(path.getFileName());
+      LocalOzoneCluster.validateEndpointFilePath(canonicalTarget, config.getDataDir());
+      Path resolvedLockFile = canonicalParent.resolve("." + path.getFileName() + ".lock");
 
       String content = renderContent(runtime, config);
-      Path tempFile = createPrivateTempFile(parent);
-      try {
-        Files.write(tempFile, content.getBytes(StandardCharsets.UTF_8));
-        Object movedFileKey = Files.readAttributes(tempFile, BasicFileAttributes.class,
-            LinkOption.NOFOLLOW_LINKS).fileKey();
-        boolean atomicMoveSucceeded = false;
+      withEndpointLock(resolvedLockFile, () -> {
+        LocalOzoneCluster.validateEndpointFilePath(canonicalTarget, config.getDataDir());
+        Path tempFile = createPrivateTempFile(canonicalParent);
         try {
-          Files.move(tempFile, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-          atomicMoveSucceeded = true;
-        } catch (AtomicMoveNotSupportedException ex) {
-          Files.move(tempFile, path, StandardCopyOption.REPLACE_EXISTING);
+          Files.write(tempFile, content.getBytes(StandardCharsets.UTF_8));
+          Object movedFileKey = Files.readAttributes(tempFile, BasicFileAttributes.class,
+              LinkOption.NOFOLLOW_LINKS).fileKey();
+          boolean atomicMoveSucceeded = false;
+          try {
+            Files.move(tempFile, canonicalTarget,
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            atomicMoveSucceeded = true;
+          } catch (AtomicMoveNotSupportedException ex) {
+            Files.move(tempFile, canonicalTarget, StandardCopyOption.REPLACE_EXISTING);
+          }
+          lockFile = resolvedLockFile;
+          publishedPath = canonicalTarget;
+          // Only claim deletion ownership when atomic rename preserved a verifiable file key.
+          publishedFileKey = atomicMoveSucceeded ? movedFileKey : null;
+          published = true;
+        } finally {
+          Files.deleteIfExists(tempFile);
         }
-        publishedFileKey = atomicMoveSucceeded ? movedFileKey
-            : Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
-        published = true;
-      } finally {
-        Files.deleteIfExists(tempFile);
-      }
+      });
     }
 
     @Override
     public synchronized void close() throws IOException {
       closed = true;
-      if (!published || path == null) {
+      if (!published || publishedPath == null || publishedFileKey == null || lockFile == null) {
+        published = false;
         return;
       }
       published = false;
-      BasicFileAttributes current;
-      try {
-        current = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-      } catch (NoSuchFileException ignored) {
-        return;
+      Object expectedKey = publishedFileKey;
+      Path targetPath = publishedPath;
+      Path activeLockFile = lockFile;
+      withEndpointLock(activeLockFile, () -> {
+        BasicFileAttributes current;
+        try {
+          current = Files.readAttributes(targetPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException ignored) {
+          return;
+        }
+        if (current.isSymbolicLink() || current.isDirectory()) {
+          return;
+        }
+        if (expectedKey.equals(current.fileKey())) {
+          Files.deleteIfExists(targetPath);
+        }
+      });
+    }
+
+    private static void withEndpointLock(Path lockPath, IoAction action) throws IOException {
+      if (Files.isSymbolicLink(lockPath)) {
+        throw new IOException("Endpoint lock file " + lockPath + " must not be a symbolic link.");
       }
-      if (current.isSymbolicLink() || current.isDirectory()) {
-        return;
+      ReentrantLock jvmLock = JVM_ENDPOINT_LOCKS.computeIfAbsent(lockPath, ignored -> new ReentrantLock());
+      jvmLock.lock();
+      try (FileChannel channel = FileChannel.open(lockPath,
+          StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+          FileLock ignored = channel.lock()) {
+        if (lockPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+          try {
+            Files.setPosixFilePermissions(lockPath, PosixFilePermissions.fromString("rw-------"));
+          } catch (IOException ex) {
+            LOG.debug("Unable to tighten permissions on endpoint lock file {}: {}", lockPath, ex.getMessage());
+          }
+        }
+        action.run();
+      } finally {
+        jvmLock.unlock();
       }
-      if (publishedFileKey != null && !publishedFileKey.equals(current.fileKey())) {
-        return;
-      }
-      Files.deleteIfExists(path);
+    }
+
+    @FunctionalInterface
+    private interface IoAction {
+      void run() throws IOException;
     }
 
     static String renderContent(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) throws IOException {

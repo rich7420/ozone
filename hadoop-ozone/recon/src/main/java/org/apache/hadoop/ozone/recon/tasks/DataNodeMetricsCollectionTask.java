@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import org.apache.hadoop.hdds.HddsUtils;
+import org.apache.hadoop.hdds.protocol.DatanodeDetails.Port;
 import org.apache.hadoop.hdds.protocol.DatanodeDetails.Port.Name;
 import org.apache.hadoop.hdds.scm.node.DatanodeInfo;
 import org.apache.hadoop.ozone.recon.MetricsServiceProviderFactory;
@@ -52,12 +53,19 @@ public class DataNodeMetricsCollectionTask implements Callable<DatanodePendingDe
       MetricsServiceProviderFactory factory) {
     this.nodeDetails = nodeDetails;
     this.httpsEnabled = httpsEnabled;
-    this.metricsServiceProvider = factory.getJmxMetricsServiceProvider(getJmxMetricsUrl());
+    String jmxUrl = getJmxMetricsUrl();
+    this.metricsServiceProvider = jmxUrl != null ? factory.getJmxMetricsServiceProvider(jmxUrl) : null;
   }
 
   @Override
   public DatanodePendingDeletionMetrics call() {
     LOG.debug("Collecting pending deletion metrics from DataNode {}", nodeDetails.getHostName());
+    if (metricsServiceProvider == null) {
+      LOG.debug("Skipping pending deletion metrics for DataNode {} because {} port is unavailable",
+          nodeDetails.getHostName(), httpsEnabled ? Name.HTTPS : Name.HTTP);
+      return new DatanodePendingDeletionMetrics(
+          nodeDetails.getHostName(), nodeDetails.getUuidString(), -1L);
+    }
     try {
       List<Map<String, Object>> metrics = metricsServiceProvider.getMetrics(BEAN_NAME);
       if (metrics == null || metrics.isEmpty()) {
@@ -79,8 +87,12 @@ public class DataNodeMetricsCollectionTask implements Callable<DatanodePendingDe
 
   private String getJmxMetricsUrl() {
     String protocol = httpsEnabled ? "https" : "http";
-    Name portName = httpsEnabled ?  Name.HTTPS : Name.HTTP;
+    Name portName = httpsEnabled ? Name.HTTPS : Name.HTTP;
+    Port port = nodeDetails.getPort(portName);
+    if (port == null) {
+      return null;
+    }
     return protocol + "://" + HddsUtils.getHostPortString(nodeDetails.getHostName(),
-        nodeDetails.getPort(portName).getValue()) + "/jmx";
+        port.getValue()) + "/jmx";
   }
 }

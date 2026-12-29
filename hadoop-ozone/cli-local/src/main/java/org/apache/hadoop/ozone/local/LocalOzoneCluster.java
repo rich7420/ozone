@@ -56,6 +56,7 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_HANDLE
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_READ_THREADPOOL_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DB_DIRS;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_GRPC_PORT_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_PREFIX;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_LEADER_READY_CHECK_INTERVAL;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SNAPSHOT_DIR;
@@ -201,6 +202,7 @@ import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
 import org.apache.hadoop.ozone.s3.OzoneConfigurationHolder;
+import org.apache.ratis.util.TimeDuration;
 import org.apache.ratis.util.function.CheckedSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -256,10 +258,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String LOCAL_SAFEMODE_REFRESH_INTERVAL_DEFAULT = "250ms";
   static final String LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT = "100ms";
   static final String LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT = "100ms";
+  static final String SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY =
+      OZONE_SCM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.min";
+  static final String SCM_FIRST_ELECTION_TIMEOUT_MAX_KEY =
+      OZONE_SCM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.max";
   static final String OM_FIRST_ELECTION_TIMEOUT_MIN_KEY =
       OZONE_OM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.min";
   static final String OM_FIRST_ELECTION_TIMEOUT_MAX_KEY =
       OZONE_OM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.max";
+  private static final String OM_RATIS_TIMEOUT_MIN_KEY =
+      OZONE_OM_HA_PREFIX + ".raft.server.rpc.timeout.min";
+  private static final String OM_RATIS_TIMEOUT_MAX_KEY =
+      OZONE_OM_HA_PREFIX + ".raft.server.rpc.timeout.max";
   static final String LOCAL_OM_FIRST_ELECTION_TIMEOUT_MIN_DEFAULT = "100ms";
   static final String LOCAL_OM_FIRST_ELECTION_TIMEOUT_MAX_DEFAULT = "200ms";
   static final String S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY = "ozone.s3g.health-check.probe.interval";
@@ -355,7 +365,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   interface BucketProvisioner {
-    void ensureBucket(InetSocketAddress s3Address, String bucket, Duration timeout) throws IOException;
+    void ensureBucket(InetSocketAddress s3Address, String displayHost, String bucket, Duration timeout)
+        throws IOException;
   }
 
   @Override
@@ -412,6 +423,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     validateStorageLayout();
     OzoneConfiguration conf = new OzoneConfiguration(seedConfiguration);
     configureLocalDefaults(conf);
+    validateFirstElectionTimeouts(conf);
     validateStorageSizingConfig(conf);
 
     acquireDataDirLock();
@@ -637,8 +649,13 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     setLocalOverrideDuration(conf, OZONE_OM_RATIS_MINIMUM_TIMEOUT_KEY,
         LOCAL_RATIS_RPC_TIMEOUT_SECONDS + "s");
     setLocalOverrideDuration(conf, HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT, "3s");
-    conf.setIfUnset(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT,
-        LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT);
+    if (!isUserConfigured(conf, SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY)) {
+      conf.setIfUnset(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT,
+          LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT);
+    } else {
+      // Preserve the 1s base when a user overrides only the raw SCM first-election minimum so max stays >= min.
+      conf.setIfUnset(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT, "1s");
+    }
     if (!isUserConfigured(conf, OM_FIRST_ELECTION_TIMEOUT_MIN_KEY)
         && !isUserConfigured(conf, OM_FIRST_ELECTION_TIMEOUT_MAX_KEY)) {
       conf.set(OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, LOCAL_OM_FIRST_ELECTION_TIMEOUT_MIN_DEFAULT);
@@ -1237,7 +1254,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         throw new IOException("Timed out after " + startupTimeout
             + " before provisioning S3 bucket '" + bucket + "'.");
       }
-      bucketProvisioner.ensureBucket(s3Address, bucket, remaining);
+      bucketProvisioner.ensureBucket(s3Address, getDisplayHost(), bucket, remaining);
     }
   }
 
@@ -1366,6 +1383,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (endpointFile == null) {
       return;
     }
+    validateEndpointFilePath(endpointFile, config.getDataDir());
+  }
+
+  static void validateEndpointFilePath(Path endpointFile, Path dataDir) throws IOException {
     String raw = endpointFile.toString();
     if (raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0 || raw.indexOf('\0') >= 0) {
       throw new IOException("Endpoint file path must not contain control characters.");
@@ -1376,14 +1397,23 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (Files.exists(endpointFile, LinkOption.NOFOLLOW_LINKS) && Files.isDirectory(endpointFile)) {
       throw new IOException("Endpoint file path " + endpointFile + " is a directory.");
     }
-    Path parent = endpointFile.getParent();
-    if (parent != null && Files.exists(parent) && !Files.isDirectory(parent)) {
-      throw new IOException("Parent path " + parent + " for endpoint file " + endpointFile
-          + " is not a directory.");
+    for (Path ancestor = endpointFile.getParent(); ancestor != null; ancestor = ancestor.getParent()) {
+      if (Files.isSymbolicLink(ancestor) && !Files.exists(ancestor)) {
+        throw new IOException("Endpoint file path " + endpointFile
+            + " traverses a dangling symbolic link " + ancestor + ".");
+      }
+      if (Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isDirectory(ancestor)) {
+          throw new IOException("Ancestor path " + ancestor + " for endpoint file " + endpointFile
+              + " is not a directory.");
+        }
+        break;
+      }
     }
-    Path dataDir = config.getDataDir();
-    if (endpointFile.startsWith(dataDir) || resolveDeepestExisting(endpointFile).startsWith(
-        resolveDeepestExisting(dataDir))) {
+    Path normalizedEndpoint = endpointFile.toAbsolutePath().normalize();
+    Path normalizedDataDir = dataDir.toAbsolutePath().normalize();
+    if (normalizedEndpoint.startsWith(normalizedDataDir)
+        || resolveDeepestExisting(normalizedEndpoint).startsWith(resolveDeepestExisting(normalizedDataDir))) {
       throw new IOException("Endpoint file path " + endpointFile
           + " must not be inside the local Ozone data dir " + dataDir + ".");
     }
@@ -1393,7 +1423,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     Path normalized = path.toAbsolutePath().normalize();
     List<Path> missingSuffix = new ArrayList<>();
     Path current = normalized;
-    while (current != null && !Files.exists(current)) {
+    while (current != null && !Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
       Path fileName = current.getFileName();
       if (fileName != null) {
         missingSuffix.add(fileName);
@@ -1403,11 +1433,64 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (current == null) {
       return normalized;
     }
+    if (Files.isSymbolicLink(current) && !Files.exists(current)) {
+      throw new IOException("Path " + path + " traverses a dangling symbolic link " + current + ".");
+    }
     Path resolved = current.toRealPath();
     for (int i = missingSuffix.size() - 1; i >= 0; i--) {
       resolved = resolved.resolve(missingSuffix.get(i));
     }
     return resolved;
+  }
+
+  private static void validateFirstElectionTimeouts(OzoneConfiguration conf) throws IOException {
+    long scmBaseMs = parseHadoopDurationMs(conf, OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT, "1s");
+    long scmMinMs = conf.get(SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY) != null
+        ? parseRatisDurationMs(conf, SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY) : scmBaseMs;
+    long scmMaxMs = conf.get(SCM_FIRST_ELECTION_TIMEOUT_MAX_KEY) != null
+        ? parseRatisDurationMs(conf, SCM_FIRST_ELECTION_TIMEOUT_MAX_KEY) : scmBaseMs + 200L;
+    validateElectionTimeoutRange("SCM", scmMinMs, scmMaxMs,
+        SCM_FIRST_ELECTION_TIMEOUT_MIN_KEY, SCM_FIRST_ELECTION_TIMEOUT_MAX_KEY);
+
+    long omTimeoutMinMs = conf.get(OM_RATIS_TIMEOUT_MIN_KEY) != null
+        ? parseRatisDurationMs(conf, OM_RATIS_TIMEOUT_MIN_KEY)
+        : TimeUnit.SECONDS.toMillis(LOCAL_RATIS_RPC_TIMEOUT_SECONDS);
+    long omTimeoutMaxMs = conf.get(OM_RATIS_TIMEOUT_MAX_KEY) != null
+        ? parseRatisDurationMs(conf, OM_RATIS_TIMEOUT_MAX_KEY)
+        : omTimeoutMinMs + 200L;
+    long omMinMs = conf.get(OM_FIRST_ELECTION_TIMEOUT_MIN_KEY) != null
+        ? parseRatisDurationMs(conf, OM_FIRST_ELECTION_TIMEOUT_MIN_KEY) : omTimeoutMinMs;
+    long omMaxMs = conf.get(OM_FIRST_ELECTION_TIMEOUT_MAX_KEY) != null
+        ? parseRatisDurationMs(conf, OM_FIRST_ELECTION_TIMEOUT_MAX_KEY) : omTimeoutMaxMs;
+    validateElectionTimeoutRange("OM", omMinMs, omMaxMs,
+        OM_FIRST_ELECTION_TIMEOUT_MIN_KEY, OM_FIRST_ELECTION_TIMEOUT_MAX_KEY);
+  }
+
+  private static void validateElectionTimeoutRange(String service, long minMs, long maxMs,
+      String minKey, String maxKey) throws IOException {
+    if (minMs < 0 || maxMs < 0 || minMs > maxMs) {
+      throw new IOException("Invalid " + service + " Ratis first-election timeout range: min (" + minMs
+          + "ms) exceeds max (" + maxMs + "ms). Set both " + minKey + " and " + maxKey
+          + " with min <= max.");
+    }
+  }
+
+  private static long parseHadoopDurationMs(OzoneConfiguration conf, String key, String defaultValue)
+      throws IOException {
+    try {
+      return conf.getTimeDuration(key, defaultValue, TimeUnit.MILLISECONDS);
+    } catch (RuntimeException ex) {
+      throw new IOException("Invalid duration for " + key + ": " + conf.get(key), ex);
+    }
+  }
+
+  private static long parseRatisDurationMs(OzoneConfiguration conf, String key) throws IOException {
+    String raw = conf.get(key);
+    try {
+      return TimeDuration.valueOf(raw.trim(), TimeUnit.MILLISECONDS).toLong(TimeUnit.MILLISECONDS);
+    } catch (RuntimeException ex) {
+      throw new IOException("Invalid Ratis duration for " + key + ": " + raw, ex);
+    }
   }
 
   private void validateStorageLayout() throws IOException {
