@@ -64,7 +64,7 @@ public class Gateway extends GenericCli implements Callable<Void> {
 
   private S3GatewayHttpServer httpServer;
   /** Servlets and static content on separate port. */
-  private BaseHttpServer contentServer;
+  private S3GatewayWebAdminServer contentServer;
   private BaseHttpServer stsServer;
   private S3GatewayMetrics metrics;
   private S3GatewayVersionMetrics versionMetrics;
@@ -186,12 +186,24 @@ public class Gateway extends GenericCli implements Callable<Void> {
   }
 
   public InetSocketAddress getHttpAddress() {
-    return this.httpServer.getHttpAddress();
+    return this.httpServer != null ? this.httpServer.getHttpAddress() : null;
   }
 
   @VisibleForTesting
   public InetSocketAddress getHttpsAddress() {
-    return this.httpServer.getHttpsAddress();
+    return this.httpServer != null ? this.httpServer.getHttpsAddress() : null;
+  }
+
+  public InetSocketAddress getWebAdminHttpAddress() {
+    return this.contentServer != null ? this.contentServer.getHttpAddress() : null;
+  }
+
+  public boolean isHealthCheckEnabled() {
+    return this.contentServer != null && this.contentServer.isHealthCheckEnabled();
+  }
+
+  public boolean isReady() {
+    return this.contentServer != null && this.contentServer.isReady();
   }
 
 }

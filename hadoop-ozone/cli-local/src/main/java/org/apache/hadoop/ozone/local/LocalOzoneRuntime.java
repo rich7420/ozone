@@ -72,6 +72,15 @@ public interface LocalOzoneRuntime extends AutoCloseable {
   String getS3Endpoint();
 
   /**
+   * Returns the S3 Gateway readiness health endpoint shown to users.
+   *
+   * @return S3 Gateway readiness endpoint, including scheme, host, port, and path; empty when unavailable
+   */
+  default String getS3HealthEndpoint() {
+    return "";
+  }
+
+  /**
    * Returns the Recon HTTP port for this local runtime.
    *
    * @return Recon port, or -1 when Recon is disabled

@@ -17,12 +17,18 @@
 
 package org.apache.hadoop.ozone.local;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.conf.StorageUnit;
 import org.apache.hadoop.ozone.ClientConfigForTesting;
@@ -128,6 +134,63 @@ class TestLocalOzoneS3 {
         ResponseBytes<GetObjectResponse> response = client.getObjectAsBytes(
             builder -> builder.bucket(bucketName).key(keyName));
         assertEquals(payload, response.asUtf8String());
+      }
+    }
+  }
+
+  @Test
+  void bootstrapsInitialBucketsIdempotentlyAndServesHealthReady() throws Exception {
+    Path dataDir = tempDir.resolve("local-ozone-s3-bootstrap");
+    OzoneConfiguration conf = new OzoneConfiguration();
+    ClientConfigForTesting.newBuilder(StorageUnit.MB).applyTo(conf);
+
+    LocalOzoneClusterConfig initialConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .addBucket("app-data")
+        .addBucket("app-logs")
+        .build();
+    try (LocalOzoneCluster cluster = new LocalOzoneCluster(initialConfig, conf)) {
+      cluster.start();
+
+      String healthUrl = cluster.getS3HealthEndpoint();
+      assertTrue(healthUrl.endsWith("/health/ready"), healthUrl);
+      HttpURLConnection conn = (HttpURLConnection) URI.create(healthUrl).toURL().openConnection(Proxy.NO_PROXY);
+      try {
+        assertEquals(HttpURLConnection.HTTP_OK, conn.getResponseCode());
+        String body = new String(conn.getInputStream().readAllBytes(), UTF_8).trim();
+        assertEquals("READY", body);
+      } finally {
+        conn.disconnect();
+      }
+
+      try (S3Client client = s3Client(cluster.getS3Endpoint(),
+          LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY, LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY)) {
+        List<String> names = client.listBuckets().buckets().stream()
+            .map(b -> b.name())
+            .collect(Collectors.toList());
+        assertTrue(names.containsAll(Arrays.asList("app-data", "app-logs")), names.toString());
+        // Verify ownership parity with advertised admin credentials.
+        client.headBucket(b -> b.bucket("app-data")
+            .expectedBucketOwner(LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY));
+        client.putObject(b -> b.bucket("app-data").key("persisted.txt"), RequestBody.fromString("kept"));
+      }
+    }
+
+    // Warm restart: existing bucket is skipped idempotently and new bucket is created.
+    LocalOzoneClusterConfig restartConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .addBucket("app-data")
+        .addBucket("app-metrics")
+        .build();
+    try (LocalOzoneCluster restarted = new LocalOzoneCluster(restartConfig, conf)) {
+      restarted.start();
+
+      try (S3Client client = s3Client(restarted.getS3Endpoint(),
+          LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY, LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY)) {
+        List<String> names = client.listBuckets().buckets().stream()
+            .map(b -> b.name())
+            .collect(Collectors.toList());
+        assertTrue(names.containsAll(Arrays.asList("app-data", "app-logs", "app-metrics")), names.toString());
+        assertEquals("kept",
+            client.getObjectAsBytes(b -> b.bucket("app-data").key("persisted.txt")).asUtf8String());
       }
     }
   }

@@ -17,20 +17,36 @@
 
 package org.apache.hadoop.ozone.local;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import org.apache.hadoop.hdds.HddsUtils;
 import org.apache.hadoop.hdds.cli.AbstractSubcommand;
 import org.apache.hadoop.hdds.cli.GenericCli;
 import org.apache.hadoop.hdds.cli.HddsVersionProvider;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.conf.TimeDurationUtil;
+import org.apache.hadoop.ozone.OmUtils;
+import org.apache.hadoop.ozone.om.exceptions.OMException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
@@ -65,6 +81,8 @@ public class OzoneLocal extends GenericCli {
   static final String ENV_RECON_PORT = "OZONE_LOCAL_RECON_PORT";
   static final String ENV_EPHEMERAL = "OZONE_LOCAL_EPHEMERAL";
   static final String ENV_STARTUP_TIMEOUT = "OZONE_LOCAL_STARTUP_TIMEOUT";
+  static final String ENV_BUCKETS = "OZONE_LOCAL_BUCKETS";
+  static final String ENV_ENDPOINT_FILE = "OZONE_LOCAL_ENDPOINT_FILE";
 
   private static final String DEFAULT_DATA_DIR_VALUE = "${env:" + ENV_DATA_DIR
       + ":-" + LocalOzoneClusterConfig.DEFAULT_DATA_DIR_VALUE + "}";
@@ -98,6 +116,7 @@ public class OzoneLocal extends GenericCli {
   private static final String DEFAULT_STARTUP_TIMEOUT_VALUE = "${env:"
       + ENV_STARTUP_TIMEOUT + ":-"
       + LocalOzoneClusterConfig.DEFAULT_STARTUP_TIMEOUT_VALUE + "}";
+  private static final String DEFAULT_ENDPOINT_FILE_VALUE = "${env:" + ENV_ENDPOINT_FILE + "}";
 
   public OzoneLocal() {
     super();
@@ -235,13 +254,27 @@ public class OzoneLocal extends GenericCli {
         description = "How long to wait for the local cluster to become ready")
     private Duration startupTimeout;
 
+    @Option(names = "--bucket",
+        split = ",",
+        description = "Create an S3 bucket on startup (repeatable or comma-separated; defaults to "
+            + ENV_BUCKETS + ")")
+    private List<String> buckets;
+
+    @Option(names = "--endpoint-file",
+        defaultValue = DEFAULT_ENDPOINT_FILE_VALUE,
+        description = "Write runtime endpoints and credentials as key=value pairs after startup")
+    private String endpointFile;
+
     @Override
     public Void call() throws Exception {
       LocalOzoneClusterConfig config = resolveConfig();
-      try (LocalOzoneRuntime runtime = createRuntime(config, getOzoneConf())) {
+      try (LocalOzoneRuntime runtime = createRuntime(config, getOzoneConf());
+          PublishedEndpointFile publishedEndpointFile = new PublishedEndpointFile(config.getEndpointFile())) {
         start(runtime);
-        printSummary(runtime, config);
-        awaitShutdown(runtime);
+        awaitShutdown(runtime, publishedEndpointFile, () -> {
+          publishedEndpointFile.publish(runtime, config);
+          printSummary(runtime, config);
+        });
       }
       return null;
     }
@@ -265,6 +298,10 @@ public class OzoneLocal extends GenericCli {
       out().println("OM RPC: " + HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getOmPort()));
       if (config.isS3gEnabled()) {
         out().println("S3 endpoint: " + runtime.getS3Endpoint());
+        String s3HealthEndpoint = runtime.getS3HealthEndpoint();
+        if (s3HealthEndpoint != null && !s3HealthEndpoint.isEmpty()) {
+          out().println("S3 health: " + s3HealthEndpoint);
+        }
         out().println("Suggested local AWS settings:");
         out().println("AWS_ACCESS_KEY_ID=" + LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY);
         out().println("AWS_SECRET_ACCESS_KEY=" + LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY);
@@ -281,12 +318,18 @@ public class OzoneLocal extends GenericCli {
     }
 
     /**
-     * Blocks until the JVM is asked to shut down (for example by Ctrl+C), closing the runtime from
-     * the shutdown hook before the JVM exits.
+     * Registers JVM shutdown cleanup, publishes readiness outputs via {@code onReady}, and blocks until
+     * the JVM is asked to shut down (for example by Ctrl+C).
      */
-    void awaitShutdown(LocalOzoneRuntime runtime) throws InterruptedException {
+    void awaitShutdown(LocalOzoneRuntime runtime, PublishedEndpointFile publishedEndpointFile,
+        CheckedRunnable onReady) throws Exception {
       CountDownLatch stopped = new CountDownLatch(1);
       Thread shutdownHook = new Thread(() -> {
+        try {
+          publishedEndpointFile.close();
+        } catch (Exception ex) {
+          LOG.warn("Failed to remove endpoint file", ex);
+        }
         try {
           runtime.close();
         } catch (Exception ex) {
@@ -297,6 +340,7 @@ public class OzoneLocal extends GenericCli {
       }, "ozone-local-shutdown");
       Runtime.getRuntime().addShutdownHook(shutdownHook);
       try {
+        onReady.run();
         stopped.await();
       } finally {
         try {
@@ -305,6 +349,11 @@ public class OzoneLocal extends GenericCli {
           // JVM shutdown is already in progress.
         }
       }
+    }
+
+    @FunctionalInterface
+    interface CheckedRunnable {
+      void run() throws Exception;
     }
 
     LocalOzoneClusterConfig resolveConfig() {
@@ -317,6 +366,11 @@ public class OzoneLocal extends GenericCli {
       validatePort(s3gPort, "--s3g-port");
       validatePort(reconPort, "--recon-port");
       validateStartupTimeout();
+      List<String> resolvedBuckets = resolveBuckets();
+      if (!resolvedBuckets.isEmpty() && !s3gEnabled) {
+        throw new IllegalArgumentException("Option --bucket requires S3 Gateway to be enabled.");
+      }
+      Path resolvedEndpointFile = resolveEndpointFile();
 
       return LocalOzoneClusterConfig.builder(resolveDataDir())
           .setFormatMode(formatMode)
@@ -331,7 +385,62 @@ public class OzoneLocal extends GenericCli {
           .setReconEnabled(reconEnabled)
           .setEphemeral(ephemeral)
           .setStartupTimeout(startupTimeout)
+          .setBuckets(resolvedBuckets)
+          .setEndpointFile(resolvedEndpointFile)
           .build();
+    }
+
+    private List<String> resolveBuckets() {
+      boolean cliSpecified = isOptionMatched("--bucket");
+      List<String> rawValues;
+      String source;
+      if (cliSpecified) {
+        rawValues = buckets == null ? Collections.emptyList() : buckets;
+        source = "--bucket";
+      } else {
+        String envBuckets = envValue(ENV_BUCKETS);
+        if (envBuckets == null || envBuckets.isEmpty()) {
+          return Collections.emptyList();
+        }
+        String[] parts = envBuckets.split(",", -1);
+        rawValues = new ArrayList<>(parts.length);
+        Collections.addAll(rawValues, parts);
+        source = ENV_BUCKETS;
+      }
+      List<String> validated = new ArrayList<>(rawValues.size());
+      for (String raw : rawValues) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.isEmpty()) {
+          throw new IllegalArgumentException("Bucket name for " + source + " must not be empty.");
+        }
+        try {
+          OmUtils.validateBucketName(trimmed, true);
+        } catch (OMException ex) {
+          throw new IllegalArgumentException("Invalid bucket name '" + trimmed + "' for " + source
+              + ": " + ex.getMessage(), ex);
+        }
+        validated.add(trimmed);
+      }
+      return validated;
+    }
+
+    private Path resolveEndpointFile() {
+      boolean cliSpecified = isOptionMatched("--endpoint-file");
+      if (endpointFile == null || endpointFile.isEmpty()) {
+        if (cliSpecified) {
+          throw new IllegalArgumentException("Path for --endpoint-file must not be empty.");
+        }
+        return null;
+      }
+      if (endpointFile.indexOf('\n') >= 0 || endpointFile.indexOf('\r') >= 0
+          || endpointFile.indexOf('\0') >= 0) {
+        throw new IllegalArgumentException("Path for --endpoint-file must not contain control characters.");
+      }
+      try {
+        return Paths.get(endpointFile);
+      } catch (InvalidPathException ex) {
+        throw new IllegalArgumentException("Invalid path for --endpoint-file: " + endpointFile, ex);
+      }
     }
 
     private Path resolveDataDir() {
@@ -342,13 +451,17 @@ public class OzoneLocal extends GenericCli {
     }
 
     private boolean isDataDirExplicitlyConfigured() {
-      if (spec() != null && spec().commandLine() != null
-          && spec().commandLine().getParseResult() != null
-          && spec().commandLine().getParseResult().hasMatchedOption("--data-dir")) {
+      if (isOptionMatched("--data-dir")) {
         return true;
       }
       String envDataDir = envValue(ENV_DATA_DIR);
       return envDataDir != null && !envDataDir.isEmpty();
+    }
+
+    private boolean isOptionMatched(String optionName) {
+      return spec() != null && spec().commandLine() != null
+          && spec().commandLine().getParseResult() != null
+          && spec().commandLine().getParseResult().hasMatchedOption(optionName);
     }
 
     String envValue(String name) {
@@ -414,6 +527,138 @@ public class OzoneLocal extends GenericCli {
       private static String durationMessage() {
         return "Use ISO-8601 like PT2M or Hadoop-style values like 120s.";
       }
+    }
+  }
+
+  /**
+   * Publishes runtime endpoints atomically with owner-only permissions and deletes only the file it created.
+   */
+  static final class PublishedEndpointFile implements AutoCloseable {
+
+    private static final Pattern SAFE_UNQUOTED_VALUE = Pattern.compile("^[A-Za-z0-9_./:@-]+$");
+
+    private final Path path;
+    private Object publishedFileKey;
+    private boolean published;
+    private boolean closed;
+
+    PublishedEndpointFile(Path path) {
+      this.path = path != null ? path.toAbsolutePath().normalize() : null;
+    }
+
+    synchronized void publish(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) throws IOException {
+      if (path == null || closed) {
+        return;
+      }
+      if (Files.isSymbolicLink(path)) {
+        throw new IOException("Endpoint file path " + path + " must not be a symbolic link.");
+      }
+      if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && Files.isDirectory(path)) {
+        throw new IOException("Endpoint file path " + path + " is a directory.");
+      }
+      Path parent = path.getParent();
+      if (parent != null) {
+        Files.createDirectories(parent);
+      }
+
+      String content = renderContent(runtime, config);
+      Path tempFile = createPrivateTempFile(parent);
+      try {
+        Files.write(tempFile, content.getBytes(StandardCharsets.UTF_8));
+        Object movedFileKey = Files.readAttributes(tempFile, BasicFileAttributes.class,
+            LinkOption.NOFOLLOW_LINKS).fileKey();
+        boolean atomicMoveSucceeded = false;
+        try {
+          Files.move(tempFile, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+          atomicMoveSucceeded = true;
+        } catch (AtomicMoveNotSupportedException ex) {
+          Files.move(tempFile, path, StandardCopyOption.REPLACE_EXISTING);
+        }
+        publishedFileKey = atomicMoveSucceeded ? movedFileKey
+            : Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+        published = true;
+      } finally {
+        Files.deleteIfExists(tempFile);
+      }
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+      closed = true;
+      if (!published || path == null) {
+        return;
+      }
+      published = false;
+      BasicFileAttributes current;
+      try {
+        current = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      } catch (NoSuchFileException ignored) {
+        return;
+      }
+      if (current.isSymbolicLink() || current.isDirectory()) {
+        return;
+      }
+      if (publishedFileKey != null && !publishedFileKey.equals(current.fileKey())) {
+        return;
+      }
+      Files.deleteIfExists(path);
+    }
+
+    static String renderContent(LocalOzoneRuntime runtime, LocalOzoneClusterConfig config) throws IOException {
+      StringBuilder builder = new StringBuilder();
+      appendEnv(builder, "DATA_DIR", config.getDataDir().toString());
+      appendEnv(builder, "SCM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getScmPort()));
+      appendEnv(builder, "OM_RPC", HddsUtils.getHostPortString(runtime.getDisplayHost(), runtime.getOmPort()));
+      if (config.isS3gEnabled()) {
+        appendEnv(builder, "S3_ENDPOINT", runtime.getS3Endpoint());
+        appendEnv(builder, "AWS_ENDPOINT_URL_S3", runtime.getS3Endpoint());
+        String s3HealthEndpoint = runtime.getS3HealthEndpoint();
+        if (s3HealthEndpoint != null && !s3HealthEndpoint.isEmpty()) {
+          appendEnv(builder, "S3_HEALTH_ENDPOINT", s3HealthEndpoint);
+        }
+        appendEnv(builder, "AWS_ACCESS_KEY_ID", LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY);
+        appendEnv(builder, "AWS_SECRET_ACCESS_KEY", LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY);
+        appendEnv(builder, "AWS_REGION", LocalOzoneClusterConfig.LOCAL_S3_REGION);
+      }
+      if (config.isReconEnabled()) {
+        appendEnv(builder, "RECON_ENDPOINT", runtime.getReconEndpoint());
+      }
+      return builder.toString();
+    }
+
+    private static void appendEnv(StringBuilder builder, String key, String value) throws IOException {
+      builder.append(key).append('=').append(formatEnvValue(key, value)).append('\n');
+    }
+
+    static String formatEnvValue(String key, String value) throws IOException {
+      if (value == null) {
+        throw new IOException("Endpoint file value for " + key + " must not be null.");
+      }
+      if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0 || value.indexOf('\0') >= 0) {
+        throw new IOException("Endpoint file value for " + key + " must not contain control characters.");
+      }
+      if (SAFE_UNQUOTED_VALUE.matcher(value).matches()) {
+        return value;
+      }
+      StringBuilder escaped = new StringBuilder(value.length() + 4);
+      escaped.append('"');
+      for (int i = 0; i < value.length(); i++) {
+        char c = value.charAt(i);
+        if (c == '\\' || c == '"' || c == '$' || c == '`') {
+          escaped.append('\\');
+        }
+        escaped.append(c);
+      }
+      escaped.append('"');
+      return escaped.toString();
+    }
+
+    private static Path createPrivateTempFile(Path parent) throws IOException {
+      if (parent != null && parent.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        return Files.createTempFile(parent, ".ozone-local-endpoint-", ".tmp",
+            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+      }
+      return Files.createTempFile(parent, ".ozone-local-endpoint-", ".tmp");
     }
   }
 }

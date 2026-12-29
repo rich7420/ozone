@@ -36,7 +36,13 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hdds.cli.GenericCli;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.ozone.test.GenericTestUtils.PrintStreamCapturer;
@@ -105,6 +111,7 @@ class TestOzoneLocal {
   @Test
   void runCommandStartsRuntimeAndPrintsStartupSummary() throws Exception {
     StubRuntime runtime = new StubRuntime("localhost", 9860, 9862, "http://localhost:9878");
+    runtime.s3HealthEndpoint = "http://localhost:19878/health/ready";
     TestableRunCommand command = new TestableRunCommand(runtime);
     CommandLine commandLine = new CommandLine(command);
     CommandResult result = execute(commandLine);
@@ -117,6 +124,7 @@ class TestOzoneLocal {
     assertTrue(text.contains("OM RPC: localhost:9862"), text);
     assertFalse(text.contains("Datanodes:"), text);
     assertTrue(text.contains("S3 endpoint: http://localhost:9878"), text);
+    assertTrue(text.contains("S3 health: http://localhost:19878/health/ready"), text);
     assertTrue(text.contains("AWS_ACCESS_KEY_ID=" + LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY), text);
     assertTrue(text.contains("AWS_SECRET_ACCESS_KEY=" + LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY), text);
     assertTrue(text.contains("AWS_REGION=" + LocalOzoneClusterConfig.LOCAL_S3_REGION), text);
@@ -322,6 +330,128 @@ class TestOzoneLocal {
         LocalOzoneClusterConfig.DEFAULT_EPHEMERAL_VALUE);
     assertEnvDefault("startupTimeout", OzoneLocal.ENV_STARTUP_TIMEOUT,
         LocalOzoneClusterConfig.DEFAULT_STARTUP_TIMEOUT_VALUE);
+    assertEquals("${env:" + OzoneLocal.ENV_ENDPOINT_FILE + "}",
+        OzoneLocal.RunCommand.class.getDeclaredField("endpointFile").getAnnotation(Option.class).defaultValue());
+  }
+
+  @Test
+  void resolveConfigParsesBucketsFromCliAndEnvWithCliPrecedence() {
+    LocalOzoneClusterConfig fromCli = resolve("--bucket", "app-data", "--bucket", "logs,app-data");
+    assertEquals(Arrays.asList("app-data", "logs"), fromCli.getBuckets());
+
+    OzoneLocal.RunCommand envCommand = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_BUCKETS.equals(name) ? "env-one, env-two, env-one" : null;
+      }
+    };
+    new CommandLine(envCommand).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    assertEquals(Arrays.asList("env-one", "env-two"), envCommand.resolveConfig().getBuckets());
+
+    OzoneLocal.RunCommand overrideCommand = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_BUCKETS.equals(name) ? "env-one,env-two" : null;
+      }
+    };
+    new CommandLine(overrideCommand).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--bucket", "cli-only");
+    assertEquals(Collections.singletonList("cli-only"), overrideCommand.resolveConfig().getBuckets());
+  }
+
+  @Test
+  void resolveConfigRejectsInvalidBucketAndEndpointFileOptions() {
+    assertConfigError("--bucket", "", "must not be empty");
+    assertConfigError("--bucket", "app-data,,logs", "must not be empty");
+    assertConfigError("--bucket", "Bad_Bucket", "Invalid bucket name");
+    assertConfigError("--endpoint-file", "", "must not be empty");
+
+    OzoneLocal.RunCommand noS3g = new OzoneLocal.RunCommand();
+    new CommandLine(noS3g).parseArgs("--no-s3g", "--bucket", "app-data");
+    IllegalArgumentException s3Error = assertThrows(IllegalArgumentException.class, noS3g::resolveConfig);
+    assertTrue(s3Error.getMessage().contains("S3 Gateway"), s3Error.getMessage());
+  }
+
+  @Test
+  void runCommandPublishesAndCleansUpEndpointFile(@TempDir Path tempDir) throws Exception {
+    Path endpointFile = tempDir.resolve("nested/local.env");
+    StubRuntime runtime = new StubRuntime("127.0.0.1", 9860, 9862, "http://127.0.0.1:9878");
+    runtime.s3HealthEndpoint = "http://127.0.0.1:19878/health/ready";
+    runtime.reconEndpoint = "http://127.0.0.1:9888";
+    AtomicReference<String> observedContent = new AtomicReference<>();
+    AtomicReference<Set<PosixFilePermission>> observedPerms = new AtomicReference<>();
+    TestableRunCommand command = new TestableRunCommand(runtime, () -> {
+      observedContent.set(Files.readString(endpointFile, UTF_8));
+      if (endpointFile.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        observedPerms.set(Files.getPosixFilePermissions(endpointFile));
+      }
+    });
+
+    CommandResult result = execute(new CommandLine(command),
+        "--data-dir", tempDir.resolve("data").toString(),
+        "--recon",
+        "--endpoint-file", endpointFile.toString());
+
+    assertEquals(0, result.exitCode);
+    String content = observedContent.get();
+    assertNotNull(content);
+    assertTrue(content.contains("S3_ENDPOINT=http://127.0.0.1:9878\n"), content);
+    assertTrue(content.contains("AWS_ENDPOINT_URL_S3=http://127.0.0.1:9878\n"), content);
+    assertTrue(content.contains("S3_HEALTH_ENDPOINT=http://127.0.0.1:19878/health/ready\n"), content);
+    assertTrue(content.contains("AWS_ACCESS_KEY_ID="
+        + LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY + "\n"), content);
+    assertTrue(content.contains("AWS_SECRET_ACCESS_KEY="
+        + LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY + "\n"), content);
+    assertTrue(content.contains("AWS_REGION=" + LocalOzoneClusterConfig.LOCAL_S3_REGION + "\n"), content);
+    assertTrue(content.contains("SCM_RPC=127.0.0.1:9860\n"), content);
+    assertTrue(content.contains("OM_RPC=127.0.0.1:9862\n"), content);
+    assertTrue(content.contains("RECON_ENDPOINT=http://127.0.0.1:9888\n"), content);
+    if (observedPerms.get() != null) {
+      assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), observedPerms.get());
+    }
+    assertFalse(Files.exists(endpointFile), "endpoint file owned by this run must be deleted on close");
+  }
+
+  @Test
+  void publishedEndpointFileEscapesSpecialValuesAndPreservesExternalReplacement(@TempDir Path tempDir)
+      throws Exception {
+    assertEquals("http://127.0.0.1:9878",
+        OzoneLocal.PublishedEndpointFile.formatEnvValue("S3_ENDPOINT", "http://127.0.0.1:9878"));
+    assertEquals("\"/tmp/my dir/\\$a\\\"b\"",
+        OzoneLocal.PublishedEndpointFile.formatEnvValue("DATA_DIR", "/tmp/my dir/$a\"b"));
+    assertEquals("\"http://[::1]:9878\"",
+        OzoneLocal.PublishedEndpointFile.formatEnvValue("S3_ENDPOINT", "http://[::1]:9878"));
+    assertThrows(IOException.class,
+        () -> OzoneLocal.PublishedEndpointFile.formatEnvValue("DATA_DIR", "line1\nline2"));
+
+    Path endpointFile = tempDir.resolve("replaced.env");
+    StubRuntime runtime = new StubRuntime("127.0.0.1", 9860, 9862, "http://127.0.0.1:9878");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(tempDir.resolve("data"))
+        .setEndpointFile(endpointFile)
+        .build();
+    try (OzoneLocal.PublishedEndpointFile published = new OzoneLocal.PublishedEndpointFile(endpointFile)) {
+      published.publish(runtime, config);
+      assertTrue(Files.exists(endpointFile));
+      // Simulate another run atomically replacing the endpoint file with a new inode.
+      Path replacement = tempDir.resolve("other.tmp");
+      Files.writeString(replacement, "OTHER=1\n", UTF_8);
+      Files.move(replacement, endpointFile, StandardCopyOption.REPLACE_EXISTING);
+    }
+    assertTrue(Files.exists(endpointFile), "closing must not delete a file replaced by another process");
+    assertEquals("OTHER=1\n", Files.readString(endpointFile, UTF_8));
+  }
+
+  @Test
+  void publishedEndpointFileDoesNotPublishAfterClose(@TempDir Path tempDir) throws Exception {
+    Path endpointFile = tempDir.resolve("closed-before-publish.env");
+    StubRuntime runtime = new StubRuntime("127.0.0.1", 9860, 9862, "http://127.0.0.1:9878");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(tempDir.resolve("data"))
+        .setEndpointFile(endpointFile)
+        .build();
+    OzoneLocal.PublishedEndpointFile published = new OzoneLocal.PublishedEndpointFile(endpointFile);
+    published.close();
+    published.publish(runtime, config);
+    assertFalse(Files.exists(endpointFile));
   }
 
   @Test
@@ -548,9 +678,15 @@ class TestOzoneLocal {
   private static final class TestableRunCommand extends OzoneLocal.RunCommand {
 
     private final LocalOzoneRuntime runtime;
+    private final CheckedRunnable afterReady;
 
     private TestableRunCommand(LocalOzoneRuntime runtime) {
+      this(runtime, () -> { });
+    }
+
+    private TestableRunCommand(LocalOzoneRuntime runtime, CheckedRunnable afterReady) {
       this.runtime = runtime;
+      this.afterReady = afterReady;
     }
 
     @Override
@@ -559,7 +695,10 @@ class TestOzoneLocal {
     }
 
     @Override
-    void awaitShutdown(LocalOzoneRuntime localRuntime) {
+    void awaitShutdown(LocalOzoneRuntime localRuntime, OzoneLocal.PublishedEndpointFile publishedEndpointFile,
+        CheckedRunnable onReady) throws Exception {
+      onReady.run();
+      afterReady.run();
       // Return immediately instead of blocking until JVM shutdown.
     }
   }
@@ -570,6 +709,7 @@ class TestOzoneLocal {
     private final int scmPort;
     private final int omPort;
     private final String s3Endpoint;
+    private String s3HealthEndpoint = "";
     private String reconEndpoint = "";
     private boolean failStart;
     private boolean started;
@@ -613,6 +753,11 @@ class TestOzoneLocal {
     @Override
     public String getS3Endpoint() {
       return s3Endpoint;
+    }
+
+    @Override
+    public String getS3HealthEndpoint() {
+      return s3HealthEndpoint;
     }
 
     @Override

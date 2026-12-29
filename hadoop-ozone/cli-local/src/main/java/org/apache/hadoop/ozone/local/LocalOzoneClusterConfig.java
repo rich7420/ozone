@@ -20,8 +20,13 @@ package org.apache.hadoop.ozone.local;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Configuration for a local Ozone cluster runtime.
@@ -85,6 +90,8 @@ public final class LocalOzoneClusterConfig {
   private final boolean reconEnabled;
   private final boolean ephemeral;
   private final Duration startupTimeout;
+  private final List<String> buckets;
+  private final Path endpointFile;
 
   private LocalOzoneClusterConfig(Builder builder) {
     dataDir = Objects.requireNonNull(builder.dataDir, "dataDir")
@@ -104,6 +111,20 @@ public final class LocalOzoneClusterConfig {
     ephemeral = builder.ephemeral;
     startupTimeout = Objects.requireNonNull(builder.startupTimeout,
         "startupTimeout");
+    buckets = normalizeBuckets(builder.buckets);
+    endpointFile = builder.endpointFile != null
+        ? builder.endpointFile.toAbsolutePath().normalize() : null;
+  }
+
+  private static List<String> normalizeBuckets(List<String> rawBuckets) {
+    if (rawBuckets == null || rawBuckets.isEmpty()) {
+      return Collections.emptyList();
+    }
+    Set<String> deduplicated = new LinkedHashSet<>();
+    for (String bucket : rawBuckets) {
+      deduplicated.add(Objects.requireNonNull(bucket, "bucket").trim());
+    }
+    return Collections.unmodifiableList(new ArrayList<>(deduplicated));
   }
 
   public Path getDataDir() {
@@ -185,6 +206,20 @@ public final class LocalOzoneClusterConfig {
     return startupTimeout;
   }
 
+  /**
+   * Returns the deduplicated list of S3 buckets to create on startup.
+   */
+  public List<String> getBuckets() {
+    return buckets;
+  }
+
+  /**
+   * Returns the path where runtime endpoints and credentials should be written, or null if disabled.
+   */
+  public Path getEndpointFile() {
+    return endpointFile;
+  }
+
   public static Builder builder() {
     return new Builder(DEFAULT_DATA_DIR);
   }
@@ -243,6 +278,8 @@ public final class LocalOzoneClusterConfig {
     private boolean reconEnabled = DEFAULT_RECON_ENABLED;
     private boolean ephemeral = DEFAULT_EPHEMERAL;
     private Duration startupTimeout = DEFAULT_STARTUP_TIMEOUT;
+    private List<String> buckets = new ArrayList<>();
+    private Path endpointFile;
 
     private Builder(Path dataDir) {
       this.dataDir = dataDir;
@@ -305,6 +342,21 @@ public final class LocalOzoneClusterConfig {
 
     public Builder setStartupTimeout(Duration value) {
       startupTimeout = value;
+      return this;
+    }
+
+    public Builder setBuckets(List<String> values) {
+      buckets = values == null ? new ArrayList<>() : new ArrayList<>(values);
+      return this;
+    }
+
+    public Builder addBucket(String value) {
+      buckets.add(Objects.requireNonNull(value, "bucket"));
+      return this;
+    }
+
+    public Builder setEndpointFile(Path value) {
+      endpointFile = value;
       return this;
     }
 

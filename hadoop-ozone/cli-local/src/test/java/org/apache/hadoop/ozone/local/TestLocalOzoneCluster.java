@@ -161,6 +161,7 @@ class TestLocalOzoneCluster {
       assertEquals(-1, prepared.getS3gPort());
       assertEquals(-1, cluster.getS3gPort());
       assertEquals("", cluster.getS3Endpoint());
+      assertEquals("", cluster.getS3HealthEndpoint());
     }
     assertFalse(loadPortState(dataDir).stringPropertyNames().stream().anyMatch(key -> key.startsWith("s3g.")));
   }
@@ -212,8 +213,111 @@ class TestLocalOzoneCluster {
       assertTrue(config.isS3gEnabled());
       assertEquals(-1, cluster.getS3gPort());
       assertEquals("", cluster.getS3Endpoint());
+      assertEquals("", cluster.getS3HealthEndpoint());
       assertNull(cluster.getS3gBoundAddress());
     }
+  }
+
+  @Test
+  void prepareConfigurationSetsS3gHealthCheckProbeIntervalDefaultAndPreservesUserOverride() throws Exception {
+    OzoneConfiguration conf = prepared(new OzoneConfiguration());
+    assertEquals(LocalOzoneCluster.LOCAL_S3G_HEALTH_CHECK_PROBE_INTERVAL_DEFAULT,
+        conf.get(LocalOzoneCluster.S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY));
+
+    OzoneConfiguration userSeed = new OzoneConfiguration();
+    userSeed.set(LocalOzoneCluster.S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY, "5s", "test-ozone-site.xml");
+    assertEquals("5s", prepared(userSeed).get(LocalOzoneCluster.S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY));
+  }
+
+  @Test
+  void prepareConfigurationRejectsInvalidBucketsBeforeFormatDeletesDataDir() throws Exception {
+    Path dataDir = tempDir.resolve("invalid-bucket-format");
+    Path marker = writeMarker(dataDir, "keep me");
+
+    LocalOzoneClusterConfig invalidName = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .addBucket("Invalid_Bucket")
+        .build();
+    assertPrepareFails(invalidName);
+    assertTrue(Files.exists(marker), "format ALWAYS must not delete data dir on invalid bucket name");
+
+    LocalOzoneClusterConfig blankName = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .addBucket("   ")
+        .build();
+    IOException blankError = assertPrepareFails(blankName);
+    assertMessageContains(blankError, "must not be empty");
+    assertTrue(Files.exists(marker));
+
+    LocalOzoneClusterConfig withoutS3g = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setS3gEnabled(false)
+        .addBucket("valid-bucket")
+        .build();
+    IOException s3Error = assertPrepareFails(withoutS3g);
+    assertMessageContains(s3Error, "S3 Gateway");
+    assertTrue(Files.exists(marker));
+  }
+
+  @Test
+  void prepareConfigurationRejectsInvalidEndpointFilesBeforeFormatDeletesDataDir() throws Exception {
+    Path dataDir = tempDir.resolve("endpoint-validation");
+    Path marker = writeMarker(dataDir, "keep me");
+
+    LocalOzoneClusterConfig insideDataDir = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setEndpointFile(dataDir.resolve("ozone.env"))
+        .build();
+    IOException insideError = assertPrepareFails(insideDataDir);
+    assertMessageContains(insideError, "must not be inside");
+    assertTrue(Files.exists(marker));
+
+    Path existingDir = Files.createDirectories(tempDir.resolve("existing-endpoint-dir"));
+    LocalOzoneClusterConfig dirConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setEndpointFile(existingDir)
+        .build();
+    IOException dirError = assertPrepareFails(dirConfig);
+    assertMessageContains(dirError, "is a directory");
+    assertTrue(Files.exists(marker));
+
+    Path symlinkTarget = tempDir.resolve("target.env");
+    Files.writeString(symlinkTarget, "existing", UTF_8);
+    Path symlinkEndpoint = Files.createSymbolicLink(tempDir.resolve("link.env"), symlinkTarget);
+    LocalOzoneClusterConfig symlinkConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setEndpointFile(symlinkEndpoint)
+        .build();
+    IOException symlinkError = assertPrepareFails(symlinkConfig);
+    assertMessageContains(symlinkError, "symbolic link");
+    assertTrue(Files.exists(marker));
+
+    Path symlinkedDataParent = Files.createSymbolicLink(tempDir.resolve("alias-data-dir"), dataDir);
+    LocalOzoneClusterConfig aliasConfig = LocalOzoneClusterConfig.builder(dataDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .setEndpointFile(symlinkedDataParent.resolve("nested/out.env"))
+        .build();
+    IOException aliasError = assertPrepareFails(aliasConfig);
+    assertMessageContains(aliasError, "must not be inside");
+    assertTrue(Files.exists(marker));
+  }
+
+  @Test
+  void localS3BucketProvisionerSignsAndResolvesAddressesDeterministically() throws Exception {
+    LocalS3BucketProvisioner provisioner = new LocalS3BucketProvisioner("admin", "admin123", "us-east-1");
+    String auth = provisioner.buildAuthorizationHeader(
+        "PUT", "/app-data", "127.0.0.1:9878", "20261229T120000Z", "20261229");
+    assertEquals("AWS4-HMAC-SHA256 Credential=admin/20261229/us-east-1/s3/aws4_request, "
+        + "SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
+        + "Signature=831d08a0f19c8eb893ecbb2b5429ad2dbd9a7c619fbbe2402258f131e87fef87", auth);
+
+    InetAddress wildcardV4 = LocalS3BucketProvisioner.resolveTargetAddress(
+        new InetSocketAddress(InetAddress.getByAddress(new byte[] {0, 0, 0, 0}), 9878));
+    assertEquals("127.0.0.1", LocalS3BucketProvisioner.formatUrlHost(wildcardV4));
+
+    InetAddress wildcardV6 = LocalS3BucketProvisioner.resolveTargetAddress(
+        new InetSocketAddress(InetAddress.getByName("::"), 9878));
+    assertEquals("[0:0:0:0:0:0:0:1]", LocalS3BucketProvisioner.formatUrlHost(wildcardV6));
   }
 
   @Test

@@ -19,11 +19,14 @@ package org.apache.hadoop.ozone.local;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -50,6 +53,8 @@ class TestLocalOzoneClusterConfig {
     assertFalse(config.isReconEnabled());
     assertFalse(config.isEphemeral());
     assertEquals(Duration.ofMinutes(2), config.getStartupTimeout());
+    assertEquals(Collections.emptyList(), config.getBuckets());
+    assertNull(config.getEndpointFile());
   }
 
   @Test
@@ -92,6 +97,9 @@ class TestLocalOzoneClusterConfig {
         .setReconEnabled(true)
         .setEphemeral(true)
         .setStartupTimeout(Duration.ofSeconds(45))
+        .setBuckets(Arrays.asList(" app-data ", "logs", "app-data"))
+        .addBucket("metrics")
+        .setEndpointFile(Paths.get("target", "local.env"))
         .build();
 
     assertEquals(Paths.get("target", "custom-local-ozone")
@@ -109,6 +117,8 @@ class TestLocalOzoneClusterConfig {
     assertTrue(config.isReconEnabled());
     assertTrue(config.isEphemeral());
     assertEquals(Duration.ofSeconds(45), config.getStartupTimeout());
+    assertEquals(Arrays.asList("app-data", "logs", "metrics"), config.getBuckets());
+    assertEquals(Paths.get("target", "local.env").toAbsolutePath().normalize(), config.getEndpointFile());
   }
 
   @Test

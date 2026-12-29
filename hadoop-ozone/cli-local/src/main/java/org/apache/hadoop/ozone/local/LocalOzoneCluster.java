@@ -189,6 +189,7 @@ import org.apache.hadoop.hdds.server.http.HttpConfig;
 import org.apache.hadoop.hdds.utils.IOUtils;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.HddsDatanodeService;
+import org.apache.hadoop.ozone.OmUtils;
 import org.apache.hadoop.ozone.OzoneSecurityUtil;
 import org.apache.hadoop.ozone.common.Storage;
 import org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration;
@@ -200,7 +201,6 @@ import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
 import org.apache.hadoop.ozone.s3.OzoneConfigurationHolder;
-import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.util.function.CheckedSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -257,11 +257,13 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String LOCAL_SCM_LEADER_READY_CHECK_INTERVAL_DEFAULT = "100ms";
   static final String LOCAL_SCM_FIRST_ELECTION_TIMEOUT_DEFAULT = "100ms";
   static final String OM_FIRST_ELECTION_TIMEOUT_MIN_KEY =
-      OZONE_OM_HA_PREFIX + "." + RaftServerConfigKeys.Rpc.FIRST_ELECTION_TIMEOUT_MIN_KEY;
+      OZONE_OM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.min";
   static final String OM_FIRST_ELECTION_TIMEOUT_MAX_KEY =
-      OZONE_OM_HA_PREFIX + "." + RaftServerConfigKeys.Rpc.FIRST_ELECTION_TIMEOUT_MAX_KEY;
+      OZONE_OM_HA_PREFIX + ".raft.server.rpc.first-election.timeout.max";
   static final String LOCAL_OM_FIRST_ELECTION_TIMEOUT_MIN_DEFAULT = "100ms";
   static final String LOCAL_OM_FIRST_ELECTION_TIMEOUT_MAX_DEFAULT = "200ms";
+  static final String S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY = "ozone.s3g.health-check.probe.interval";
+  static final String LOCAL_S3G_HEALTH_CHECK_PROBE_INTERVAL_DEFAULT = "1s";
   // Block size stays <= 10% of container size so SCM reuse (used + block <= size) reaches the 90% DN close threshold.
   static final String LOCAL_CONTAINER_SIZE_DEFAULT = "1GB";
   static final String LOCAL_BLOCK_SIZE_DEFAULT = "64MB";
@@ -321,6 +323,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   private final LocalOzoneClusterConfig config;
   private final OzoneConfiguration seedConfiguration;
+  private final BucketProvisioner bucketProvisioner;
   private boolean closed;
 
   private PreparedConfiguration preparedConfiguration;
@@ -337,9 +340,22 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   public LocalOzoneCluster(LocalOzoneClusterConfig config,
       OzoneConfiguration seedConfiguration) {
+    this(config, seedConfiguration, new LocalS3BucketProvisioner(
+        LocalOzoneClusterConfig.LOCAL_S3_ACCESS_KEY,
+        LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY,
+        LocalOzoneClusterConfig.LOCAL_S3_REGION));
+  }
+
+  LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
+      BucketProvisioner bucketProvisioner) {
     this.config = Objects.requireNonNull(config, "config");
     this.seedConfiguration = new OzoneConfiguration(
         Objects.requireNonNull(seedConfiguration, "seedConfiguration"));
+    this.bucketProvisioner = Objects.requireNonNull(bucketProvisioner, "bucketProvisioner");
+  }
+
+  interface BucketProvisioner {
+    void ensureBucket(InetSocketAddress s3Address, String bucket, Duration timeout) throws IOException;
   }
 
   @Override
@@ -372,6 +388,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       if (config.isS3gEnabled()) {
         startS3Gateway(prepared.getConfiguration(),
             remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+        waitForS3GatewayReadiness(remainingTimeout(startupStartNanos, startupTimeout), startupTimeout);
+        provisionInitialBuckets(startupStartNanos, startupTimeout);
       }
     } catch (Exception ex) {
       // Roll back without latching closed: the caller's close() still owns the
@@ -389,6 +407,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     // Every rejection of user input, validateStorageLayout() and the port/disk checks included, runs before
     // prepareStorageLayout(), which clears the data dir in format mode ALWAYS.
     requireSupportedDatanodeCount();
+    validateBuckets();
+    validateEndpointFile();
     validateStorageLayout();
     OzoneConfiguration conf = new OzoneConfiguration(seedConfiguration);
     configureLocalDefaults(conf);
@@ -447,6 +467,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   public String getS3Endpoint() {
     int port = getS3gPort();
     return port > 0 ? "http://" + address(getDisplayHost(), port) : "";
+  }
+
+  @Override
+  public String getS3HealthEndpoint() {
+    if (s3Gateway == null || !s3Gateway.isHealthCheckEnabled()) {
+      return "";
+    }
+    InetSocketAddress webAdminAddress = s3Gateway.getWebAdminHttpAddress();
+    if (webAdminAddress == null || webAdminAddress.getPort() <= 0) {
+      return "";
+    }
+    return "http://" + address(getDisplayHost(), webAdminAddress.getPort()) + "/health/ready";
   }
 
   /** Returns the bound S3 Gateway HTTP address, or null when the S3 Gateway is not running. */
@@ -899,6 +931,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     setLocalOverride(conf, OZONE_S3G_HTTP_ENABLED_KEY, true);
     // S3StorageType maps an explicit STANDARD to RATIS/THREE regardless of the local STAND_ALONE/ONE replication.
     setLocalOverride(conf, OZONE_S3G_STANDARD_STORAGE_CLASS_USE_CLIENT_DEFAULT_KEY, true);
+    conf.setIfUnset(S3G_HEALTH_CHECK_PROBE_INTERVAL_KEY, LOCAL_S3G_HEALTH_CHECK_PROBE_INTERVAL_DEFAULT);
 
     int s3gHttpPort = reservePort(portAllocator, persistedPorts, S3G_HTTP_PORT_KEY, config.getS3gPort());
     int s3gWebHttpPort = reservePort(portAllocator, persistedPorts, S3G_WEBADMIN_HTTP_PORT_KEY, 0);
@@ -1180,6 +1213,34 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     waitForReadiness(this::clusterReadinessBlocker, "Ozone cluster", timeout, totalTimeout);
   }
 
+  private void waitForS3GatewayReadiness(Duration timeout, Duration totalTimeout) throws Exception {
+    if (s3Gateway == null || !s3Gateway.isHealthCheckEnabled()) {
+      return;
+    }
+    waitForReadiness(
+        () -> s3Gateway.isReady() ? null : "S3 Gateway readiness probe has not succeeded yet",
+        "S3 Gateway", timeout, totalTimeout);
+  }
+
+  void provisionInitialBuckets(long startupStartNanos, Duration startupTimeout) throws IOException {
+    List<String> buckets = config.getBuckets();
+    if (buckets.isEmpty()) {
+      return;
+    }
+    InetSocketAddress s3Address = getS3gBoundAddress();
+    if (s3Address == null || s3Address.getPort() <= 0) {
+      throw new IOException("Cannot provision S3 buckets because the local S3 Gateway is not bound.");
+    }
+    for (String bucket : buckets) {
+      Duration remaining = remainingTimeout(startupStartNanos, startupTimeout);
+      if (remaining.isZero() || remaining.isNegative()) {
+        throw new IOException("Timed out after " + startupTimeout
+            + " before provisioning S3 bucket '" + bucket + "'.");
+      }
+      bucketProvisioner.ensureBucket(s3Address, bucket, remaining);
+    }
+  }
+
   static Duration remainingTimeout(long startNanos, Duration totalTimeout) {
     Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
     Duration remaining = totalTimeout.minus(elapsed);
@@ -1282,6 +1343,71 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
           + "; each datanode reserves " + DATANODE_PORT_KEY_SUFFIXES.length
           + " local ports.");
     }
+  }
+
+  private void validateBuckets() throws IOException {
+    List<String> buckets = config.getBuckets();
+    if (buckets.isEmpty()) {
+      return;
+    }
+    if (!config.isS3gEnabled()) {
+      throw new IOException("Initial --bucket provisioning requires S3 Gateway to be enabled.");
+    }
+    for (String bucket : buckets) {
+      if (bucket.isEmpty()) {
+        throw new IOException("Initial --bucket name must not be empty.");
+      }
+      OmUtils.validateBucketName(bucket, true);
+    }
+  }
+
+  private void validateEndpointFile() throws IOException {
+    Path endpointFile = config.getEndpointFile();
+    if (endpointFile == null) {
+      return;
+    }
+    String raw = endpointFile.toString();
+    if (raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0 || raw.indexOf('\0') >= 0) {
+      throw new IOException("Endpoint file path must not contain control characters.");
+    }
+    if (Files.isSymbolicLink(endpointFile)) {
+      throw new IOException("Endpoint file path " + endpointFile + " must not be a symbolic link.");
+    }
+    if (Files.exists(endpointFile, LinkOption.NOFOLLOW_LINKS) && Files.isDirectory(endpointFile)) {
+      throw new IOException("Endpoint file path " + endpointFile + " is a directory.");
+    }
+    Path parent = endpointFile.getParent();
+    if (parent != null && Files.exists(parent) && !Files.isDirectory(parent)) {
+      throw new IOException("Parent path " + parent + " for endpoint file " + endpointFile
+          + " is not a directory.");
+    }
+    Path dataDir = config.getDataDir();
+    if (endpointFile.startsWith(dataDir) || resolveDeepestExisting(endpointFile).startsWith(
+        resolveDeepestExisting(dataDir))) {
+      throw new IOException("Endpoint file path " + endpointFile
+          + " must not be inside the local Ozone data dir " + dataDir + ".");
+    }
+  }
+
+  private static Path resolveDeepestExisting(Path path) throws IOException {
+    Path normalized = path.toAbsolutePath().normalize();
+    List<Path> missingSuffix = new ArrayList<>();
+    Path current = normalized;
+    while (current != null && !Files.exists(current)) {
+      Path fileName = current.getFileName();
+      if (fileName != null) {
+        missingSuffix.add(fileName);
+      }
+      current = current.getParent();
+    }
+    if (current == null) {
+      return normalized;
+    }
+    Path resolved = current.toRealPath();
+    for (int i = missingSuffix.size() - 1; i >= 0; i--) {
+      resolved = resolved.resolve(missingSuffix.get(i));
+    }
+    return resolved;
   }
 
   private void validateStorageLayout() throws IOException {
