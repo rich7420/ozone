@@ -583,12 +583,6 @@ class TestLocalOzoneCluster {
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, 0));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, 0));
     assertEquals(4, conf.getInt(LocalOzoneCluster.DATANODE_READ_CHUNK_THREADS_PER_VOLUME_KEY, 0));
-    assertEquals(1, conf.getInt(LocalOzoneCluster.SCM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, 0));
-    assertEquals(2, conf.getInt(LocalOzoneCluster.SCM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, 0));
-    assertEquals(1, conf.getInt(LocalOzoneCluster.OM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, 0));
-    assertEquals(2, conf.getInt(LocalOzoneCluster.OM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, 0));
-    assertEquals(1, conf.getInt(LocalOzoneCluster.DN_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, 0));
-    assertEquals(2, conf.getInt(LocalOzoneCluster.DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, 0));
     assertEquals(LocalOzoneCluster.LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT,
         conf.get(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE));
     assertEquals(LocalOzoneCluster.LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT,
@@ -618,6 +612,27 @@ class TestLocalOzoneCluster {
     assertTrue(userConf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false));
     assertFalse(userConf.getBoolean(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, true));
+  }
+
+  @Test
+  void configureLocalRatisNettyEventLoopThreadsSetsDefaultAndRespectsUserOverride() {
+    String key = LocalOzoneCluster.RATIS_NETTY_EVENT_LOOP_THREADS_KEY;
+    String previous = System.getProperty(key);
+    try {
+      System.clearProperty(key);
+      LocalOzoneCluster.configureLocalRatisNettyEventLoopThreads();
+      assertEquals(LocalOzoneCluster.LOCAL_RATIS_NETTY_EVENT_LOOP_THREADS_DEFAULT, System.getProperty(key));
+
+      System.setProperty(key, "8");
+      LocalOzoneCluster.configureLocalRatisNettyEventLoopThreads();
+      assertEquals("8", System.getProperty(key));
+    } finally {
+      if (previous == null) {
+        System.clearProperty(key);
+      } else {
+        System.setProperty(key, previous);
+      }
+    }
   }
 
   @Test

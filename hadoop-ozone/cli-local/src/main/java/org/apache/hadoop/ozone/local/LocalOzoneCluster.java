@@ -307,17 +307,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String DN_RATIS_GRPC_SERVER_HOST_KEY = HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.server.host";
   static final String DN_RATIS_GRPC_CLIENT_HOST_KEY = HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.client.host";
   static final String DN_RATIS_GRPC_ADMIN_HOST_KEY = HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.admin.host";
-  static final String SCM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY = OZONE_SCM_HA_PREFIX + ".raft.grpc.server.boss-group.size";
-  static final String SCM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY =
-      OZONE_SCM_HA_PREFIX + ".raft.grpc.server.worker-group.size";
-  static final String OM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY = OZONE_OM_HA_PREFIX + ".raft.grpc.server.boss-group.size";
-  static final String OM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY = OZONE_OM_HA_PREFIX + ".raft.grpc.server.worker-group.size";
-  static final String DN_RATIS_GRPC_BOSS_GROUP_SIZE_KEY =
-      HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.server.boss-group.size";
-  static final String DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY =
-      HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.server.worker-group.size";
-  static final String LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT = "1";
-  static final String LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT = "2";
+  static final String RATIS_NETTY_EVENT_LOOP_THREADS_KEY =
+      "org.apache.ratis.thirdparty.io.netty.eventLoopThreads";
+  static final String LOCAL_RATIS_NETTY_EVENT_LOOP_THREADS_DEFAULT = "4";
   static final String WELD_EXECUTOR_THREAD_POOL_TYPE_KEY = "org.jboss.weld.executor.threadPoolType";
   static final String WELD_EXECUTOR_THREAD_POOL_SIZE_KEY = "org.jboss.weld.executor.threadPoolSize";
   static final String WELD_EXECUTOR_THREAD_POOL_KEEP_ALIVE_KEY = "org.jboss.weld.executor.threadPoolKeepAliveTime";
@@ -970,12 +962,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.setIfUnset(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT);
     conf.setIfUnset(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT);
     conf.setIfUnset(DATANODE_READ_CHUNK_THREADS_PER_VOLUME_KEY, LOCAL_DATANODE_READ_CHUNK_THREADS_DEFAULT);
-    conf.setIfUnset(SCM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT);
-    conf.setIfUnset(SCM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
-    conf.setIfUnset(OM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT);
-    conf.setIfUnset(OM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
-    conf.setIfUnset(DN_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT);
-    conf.setIfUnset(DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
+    // Keep per-server Ratis gRPC boss/worker group sizes unset (0) so SCM/OM/DN share gRPC's pooled Netty
+    // event loop (sized via RATIS_NETTY_EVENT_LOOP_THREADS_KEY) and avoid 3 x 2s quiet-period shutdown stalls.
     conf.setIfUnset(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE, LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT);
     conf.setIfUnset(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE, LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT);
   }
@@ -1509,8 +1497,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private static void initializeProcessGlobals(OzoneConfiguration conf) {
-    // Initialize process-wide Hadoop UGI and OpenTelemetry tracing once on the main thread
-    // before spawning parallel service startup workers.
+    // Initialize process-wide Hadoop UGI, Ratis Netty thread cap, and OpenTelemetry tracing once
+    // on the main thread before spawning parallel service startup workers.
+    configureLocalRatisNettyEventLoopThreads();
     UserGroupInformation.setConfiguration(conf);
     TracingUtil.installMdcContextStorage();
     TracingUtil.initTracing("OzoneLocal", conf);
@@ -1559,6 +1548,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   private boolean isLocalS3ClusterReady() {
     return localS3Ready && clusterReadinessBlocker(false) == null;
+  }
+
+  static void configureLocalRatisNettyEventLoopThreads() {
+    setSystemPropertyIfUnset(RATIS_NETTY_EVENT_LOOP_THREADS_KEY, LOCAL_RATIS_NETTY_EVENT_LOOP_THREADS_DEFAULT);
   }
 
   static void configureLocalWeldThreadPool() {
