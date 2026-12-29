@@ -35,8 +35,10 @@ import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.stream.IntStream;
@@ -45,7 +47,9 @@ import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.ozone.client.OzoneBucket;
 import org.apache.hadoop.ozone.client.OzoneClient;
 import org.apache.hadoop.ozone.client.OzoneClientStub;
+import org.apache.hadoop.ozone.s3.commontypes.CommonPrefix;
 import org.apache.hadoop.ozone.s3.commontypes.EncodingTypeObject;
+import org.apache.hadoop.ozone.s3.commontypes.KeyMetadata;
 import org.apache.hadoop.ozone.s3.commontypes.ObjectKeyNameAdapter;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
@@ -219,6 +223,7 @@ public class TestBucketList {
   public void listWithPrefixAndDelimiter2() throws OS3Exception, IOException {
     setup("dir1/file2", "dir1/dir2/file2", "dir1bh/file", "dir1bha/file2", "file2");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, "/");
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "dir1bh");
     bucketEndpoint.queryParamsForTest().set(QueryParams.START_AFTER, "dir1/dir2/file2");
@@ -260,6 +265,7 @@ public class TestBucketList {
     // As we have 5 keys, with max keys 2 we should call list 3 times.
 
     // First time
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "");
     bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
     ListObjectResponse getBucketResponse =
@@ -301,6 +307,7 @@ public class TestBucketList {
 
     ListObjectResponse getBucketResponse;
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, "/");
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "test/");
     bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
@@ -336,6 +343,7 @@ public class TestBucketList {
     // As we have 5 keys, with max keys 2 we should call list 3 times.
 
     // First time
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, "/");
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "dir");
     bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
@@ -365,6 +373,7 @@ public class TestBucketList {
   public void listWithContinuationTokenFail() throws IOException {
     setup("dir1/file2", "dir1/dir2/file2", "dir1bh/file", "dir1bha/file2", "dir1", "dir2", "dir3");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, "/");
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "dir");
     bucketEndpoint.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, "random");
@@ -378,6 +387,7 @@ public class TestBucketList {
   public void testStartAfter() throws IOException, OS3Exception {
     setup("dir1/file1", "dir1bh/file1", "dir1bha/file1", "dir0/file1", "dir2/file1");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     ListObjectResponse getBucketResponse =
         (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
 
@@ -436,6 +446,7 @@ public class TestBucketList {
     String startAfter = "data=";
     String encodingType = ENCODING_TYPE;
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, delimiter);
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, prefix);
     bucketEndpoint.queryParamsForTest().set(QueryParams.ENCODING_TYPE, encodingType);
@@ -619,6 +630,7 @@ public class TestBucketList {
   public void listWithEmptyContinuationToken() throws OS3Exception, IOException {
     setup("bar", "baz", "foo", "quxx");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "");
     bucketEndpoint.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, "");
     ListObjectResponse response =
@@ -638,6 +650,7 @@ public class TestBucketList {
   public void listEchoesContinuationToken() throws OS3Exception, IOException {
     setup("bar", "baz", "foo", "quxx");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "");
     bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 1);
     ListObjectResponse first = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
@@ -664,6 +677,7 @@ public class TestBucketList {
       throws OS3Exception, IOException {
     setup("bar", "baz", "foo", "quxx");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.PREFIX, "");
     bucketEndpoint.queryParamsForTest().set(QueryParams.START_AFTER, "bar");
     bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 1);
@@ -834,7 +848,14 @@ public class TestBucketList {
     assertThat(first.getCommonPrefixes()).extracting(p -> p.getPrefix().getName()).containsExactly("dir:");
     assertThat(first.getContents()).isEmpty();
     assertThat(first.isTruncated()).isTrue();
-    assertThat(first.getNextMarker()).isEqualTo("dir:a");
+    assertThat(first.getNextMarker()).isEqualTo("dir:");
+    assertNull(first.getNextToken());
+
+    StringWriter firstXml = new StringWriter();
+    JAXB.marshal(first, firstXml);
+    assertThat(firstXml.toString())
+        .contains("<Marker></Marker>", "<NextMarker>dir:</NextMarker>")
+        .doesNotContain("<KeyCount>", "<NextContinuationToken>", "<ContinuationToken>", "<StartAfter>");
 
     bucketEndpoint.queryParamsForTest().set(QueryParams.MARKER, first.getNextMarker());
     ListObjectResponse second = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
@@ -842,12 +863,14 @@ public class TestBucketList {
     assertThat(second.getCommonPrefixes()).isEmpty();
     assertThat(second.getContents()).extracting(k -> k.getKey().getName()).containsExactly("file");
     assertThat(second.isTruncated()).isFalse();
+    assertNull(second.getNextMarker());
   }
 
   @Test
   public void listObjectsV2FiltersCommonPrefixesByStartAfter() throws Exception {
     setup("dir/a", "dir/b", "file");
 
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
     bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, "/");
     bucketEndpoint.queryParamsForTest().set(QueryParams.START_AFTER, "dir/a");
     ListObjectResponse result = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
@@ -1021,7 +1044,7 @@ public class TestBucketList {
 
     assertThat(first.getCommonPrefixes()).extracting(p -> p.getPrefix().getName()).containsExactly("p:");
     assertTrue(first.isTruncated());
-    assertEquals("p:a", first.getNextMarker());
+    assertNull(first.getNextMarker());
     assertEquals("p:c", ContinueToken.decodeFromString(first.getNextToken()).getLastKey());
 
     bucketEndpoint.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, first.getNextToken());
@@ -1127,6 +1150,299 @@ public class TestBucketList {
       }
       assertEquals(expectedKeys, gotKeys, "Keys mismatch: " + label);
       assertEquals(new ArrayList<>(expectedPrefixes), gotPrefixes, "Prefixes mismatch: " + label);
+    }
+  }
+
+  @Test
+  public void listObjectsV1UrlEncodesMarkersAndSeparatesV1V2Xml() throws Exception {
+    setup("a b", "a+b", "a%20b", "ts=10:00/a", "ts=10:00/b", "z");
+
+    bucketEndpoint.queryParamsForTest().set(QueryParams.ENCODING_TYPE, ENCODING_TYPE);
+    bucketEndpoint.queryParamsForTest().set(QueryParams.DELIMITER, "/");
+    bucketEndpoint.queryParamsForTest().set(QueryParams.MARKER, "a b");
+    bucketEndpoint.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 3);
+    ListObjectResponse page1 = (ListObjectResponse) bucketEndpoint.get(BUCKET_NAME).getEntity();
+
+    assertTrue(page1.isTruncated());
+    assertEquals("a b", page1.getMarker());
+    assertEquals("ts=10:00/", page1.getNextMarker());
+    assertNull(page1.getNextToken());
+
+    StringWriter xml1 = new StringWriter();
+    JAXB.marshal(page1, xml1);
+    String rawXml1 = xml1.toString();
+    assertThat(rawXml1)
+        .contains("<Marker>a%20b</Marker>", "<NextMarker>ts%3D10%3A00/</NextMarker>",
+            "<EncodingType>url</EncodingType>")
+        .doesNotContain("<KeyCount>", "<ContinuationToken>", "<NextContinuationToken>", "<StartAfter>");
+
+    // V2 must omit Marker and NextMarker while emitting KeyCount and NextContinuationToken.
+    BucketEndpoint v2 = newBucketEndpointBuilder().setClient(client).build();
+    v2.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
+    v2.queryParamsForTest().set(QueryParams.ENCODING_TYPE, ENCODING_TYPE);
+    v2.queryParamsForTest().set(QueryParams.DELIMITER, "/");
+    v2.queryParamsForTest().set(QueryParams.START_AFTER, "a b");
+    v2.queryParamsForTest().setInt(QueryParams.MAX_KEYS, 3);
+    ListObjectResponse v2Page1 = (ListObjectResponse) v2.get(BUCKET_NAME).getEntity();
+    StringWriter v2Xml = new StringWriter();
+    JAXB.marshal(v2Page1, v2Xml);
+    assertThat(v2Xml.toString())
+        .contains("<KeyCount>3</KeyCount>", "<StartAfter>a%20b</StartAfter>", "<NextContinuationToken>")
+        .doesNotContain("<Marker>", "<NextMarker>");
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {17L, 18L, 19L})
+  public void listingPagesMatchIndependentModel(long seed) throws Exception {
+    SplittableRandom corpusRng = new SplittableRandom(seed);
+    SplittableRandom queryRng = new SplittableRandom(seed * 31L + 7L);
+    String[] mandatory = {
+        "a", "a b", "a+b", "a%20b", "a%25b", "a&b",
+        "dir:a", "dir:b", "file", "ts=10:00/a", "ts=10:00/b",
+        "m__1", "m__2", "m_z", "utf8/α", "utf8/檔案"
+    };
+    String[] extraPool = {
+        "ab", "abc", "a/b", "a/c", "a//b", "a<b", "a>b",
+        "dir/", "dir/1", "dir/sub/x", "dir2/y",
+        "p:a", "p:b", "p:c", "q:a", "m___3", "aaa", "aaaa", "aaab", "z"
+    };
+    Set<String> corpusSet = new LinkedHashSet<>(Arrays.asList(mandatory));
+    int extraCount = 4 + corpusRng.nextInt(12);
+    for (int i = 0; i < extraCount; i++) {
+      corpusSet.add(extraPool[corpusRng.nextInt(extraPool.length)]);
+    }
+    String[] corpus = corpusSet.toArray(new String[0]);
+    Arrays.sort(corpus);
+    setup(corpus);
+
+    String[] prefixes = {"", "a", "dir:", "dir/", "ts=10:00/", "m_", "utf8/", "missing/"};
+    String[] delimiters = {"", "/", ":", "__"};
+    String[] lowerBounds = {"", "a", "a b", "a+b", "dir:", "dir:a", "m__", "ts=10:00/", "z"};
+    int[] pageSizes = {0, 1, 2, 3, 5};
+
+    for (int trial = 0; trial < 45; trial++) {
+      String prefix = prefixes[queryRng.nextInt(prefixes.length)];
+      String delimiter = delimiters[queryRng.nextInt(delimiters.length)];
+      String lowerBound = lowerBounds[queryRng.nextInt(lowerBounds.length)];
+      int maxKeys = pageSizes[queryRng.nextInt(pageSizes.length)];
+      boolean urlEncode = queryRng.nextBoolean();
+      String label = "seed=" + seed + " trial=" + trial + " p=" + prefix
+          + " d=" + delimiter + " lb=" + lowerBound + " mk=" + maxKeys + " enc=" + urlEncode;
+
+      List<LogicalEntry> expectedAll = computeIndependentLogicalEntries(corpus, prefix, delimiter, lowerBound);
+      verifyV1Pages(expectedAll, prefix, delimiter, lowerBound, maxKeys, urlEncode, label);
+      verifyV2Pages(expectedAll, prefix, delimiter, lowerBound, maxKeys, urlEncode, label);
+      verifyVersionsPages(expectedAll, prefix, delimiter, lowerBound, maxKeys, urlEncode, label);
+    }
+  }
+
+  private void verifyV1Pages(List<LogicalEntry> expectedAll, String prefix, String delimiter,
+      String initialMarker, int maxKeys, boolean urlEncode, String label) throws Exception {
+    String marker = initialMarker;
+    int offset = 0;
+    int pages = 0;
+    while (true) {
+      BucketEndpoint ep = newBucketEndpointBuilder().setClient(client).build();
+      ep.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
+      if (!prefix.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.PREFIX, prefix);
+      }
+      if (!delimiter.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.DELIMITER, delimiter);
+      }
+      if (!marker.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.MARKER, marker);
+      }
+      if (urlEncode) {
+        ep.queryParamsForTest().set(QueryParams.ENCODING_TYPE, ENCODING_TYPE);
+      }
+      ListObjectResponse page = (ListObjectResponse) ep.get(BUCKET_NAME).getEntity();
+      pages++;
+      int end = Math.min(offset + maxKeys, expectedAll.size());
+      List<LogicalEntry> expectedPage = expectedAll.subList(offset, end);
+      boolean expectedTruncated = maxKeys > 0 && end < expectedAll.size();
+      assertPageMatches(expectedPage, page.getContents(), page.getCommonPrefixes(), "V1 " + label + " pg=" + pages);
+      assertEquals(expectedTruncated, page.isTruncated(), "V1 trunc " + label);
+      assertNull(page.getNextToken(), "V1 nextToken " + label);
+      if (pages == 1) {
+        StringWriter xml = new StringWriter();
+        JAXB.marshal(page, xml);
+        String raw = xml.toString();
+        assertThat(raw).contains("<Marker>")
+            .doesNotContain("<KeyCount>", "<ContinuationToken>", "<NextContinuationToken>", "<StartAfter>");
+      }
+      if (!page.isTruncated()) {
+        assertNull(page.getNextMarker(), "V1 final nextMarker " + label);
+        break;
+      }
+      String expectedNext = expectedPage.get(expectedPage.size() - 1).name;
+      assertEquals(expectedNext, page.getNextMarker(), "V1 nextMarker " + label);
+      marker = page.getNextMarker();
+      offset = end;
+      assertTrue(pages <= expectedAll.size() + 2, "V1 loop " + label);
+    }
+    if (maxKeys > 0) {
+      int finalPageSize = expectedAll.isEmpty() ? 0 : Math.min(maxKeys, expectedAll.size() - offset);
+      assertEquals(expectedAll.size(), offset + finalPageSize, "V1 complete " + label);
+    }
+  }
+
+  private void verifyV2Pages(List<LogicalEntry> expectedAll, String prefix, String delimiter,
+      String startAfter, int maxKeys, boolean urlEncode, String label) throws Exception {
+    String token = null;
+    int offset = 0;
+    int pages = 0;
+    while (true) {
+      BucketEndpoint ep = newBucketEndpointBuilder().setClient(client).build();
+      ep.queryParamsForTest().setInt(QueryParams.LIST_TYPE, 2);
+      ep.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
+      if (!prefix.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.PREFIX, prefix);
+      }
+      if (!delimiter.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.DELIMITER, delimiter);
+      }
+      if (!startAfter.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.START_AFTER, startAfter);
+      }
+      if (token != null) {
+        ep.queryParamsForTest().set(QueryParams.CONTINUATION_TOKEN, token);
+      }
+      if (urlEncode) {
+        ep.queryParamsForTest().set(QueryParams.ENCODING_TYPE, ENCODING_TYPE);
+      }
+      ListObjectResponse page = (ListObjectResponse) ep.get(BUCKET_NAME).getEntity();
+      pages++;
+      int end = Math.min(offset + maxKeys, expectedAll.size());
+      List<LogicalEntry> expectedPage = expectedAll.subList(offset, end);
+      boolean expectedTruncated = maxKeys > 0 && end < expectedAll.size();
+      assertPageMatches(expectedPage, page.getContents(), page.getCommonPrefixes(), "V2 " + label + " pg=" + pages);
+      assertEquals(expectedPage.size(), page.getKeyCount(), "V2 keyCount " + label);
+      assertEquals(expectedTruncated, page.isTruncated(), "V2 trunc " + label);
+      assertNull(page.getMarker(), "V2 marker " + label);
+      assertNull(page.getNextMarker(), "V2 nextMarker " + label);
+      if (pages == 1) {
+        StringWriter xml = new StringWriter();
+        JAXB.marshal(page, xml);
+        assertThat(xml.toString()).contains("<KeyCount>" + expectedPage.size() + "</KeyCount>")
+            .doesNotContain("<Marker>", "<NextMarker>");
+      }
+      if (!page.isTruncated()) {
+        assertNull(page.getNextToken(), "V2 final nextToken " + label);
+        break;
+      }
+      token = page.getNextToken();
+      assertNotNull(token, "V2 nextToken " + label);
+      offset = end;
+      assertTrue(pages <= expectedAll.size() + 2, "V2 loop " + label);
+    }
+  }
+
+  private void verifyVersionsPages(List<LogicalEntry> expectedAll, String prefix, String delimiter,
+      String initialKeyMarker, int maxKeys, boolean urlEncode, String label) throws Exception {
+    String keyMarker = initialKeyMarker;
+    int offset = 0;
+    int pages = 0;
+    while (true) {
+      BucketEndpoint ep = newBucketEndpointBuilder().setClient(client).build();
+      ep.queryParamsForTest().set(QueryParams.VERSIONS, "");
+      ep.queryParamsForTest().setInt(QueryParams.MAX_KEYS, maxKeys);
+      if (!prefix.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.PREFIX, prefix);
+      }
+      if (!delimiter.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.DELIMITER, delimiter);
+      }
+      if (!keyMarker.isEmpty()) {
+        ep.queryParamsForTest().set(QueryParams.KEY_MARKER, keyMarker);
+      }
+      if (urlEncode) {
+        ep.queryParamsForTest().set(QueryParams.ENCODING_TYPE, ENCODING_TYPE);
+      }
+      ListVersionsResult page = (ListVersionsResult) ep.get(BUCKET_NAME).getEntity();
+      pages++;
+      int end = Math.min(offset + maxKeys, expectedAll.size());
+      List<LogicalEntry> expectedPage = expectedAll.subList(offset, end);
+      boolean expectedTruncated = maxKeys > 0 && end < expectedAll.size();
+      assertPageMatches(expectedPage, page.getVersions(), page.getCommonPrefixes(), "Ver " + label + " pg=" + pages);
+      assertEquals(expectedTruncated, page.isTruncated(), "Ver trunc " + label);
+      if (pages == 1) {
+        StringWriter xml = new StringWriter();
+        JAXB.marshal(page, xml);
+        assertThat(xml.toString()).contains("<KeyMarker>", "<VersionIdMarker>")
+            .doesNotContain("<KeyCount>", "<NextContinuationToken>", "<Marker>");
+      }
+      if (!page.isTruncated()) {
+        assertNull(page.getNextKeyMarker(), "Ver final nextKeyMarker " + label);
+        break;
+      }
+      assertNotNull(page.getNextKeyMarker(), "Ver nextKeyMarker " + label);
+      assertEquals(expectedPage.get(expectedPage.size() - 1).firstKey, page.getNextKeyMarker().getName(),
+          "Ver nextKeyMarker value " + label);
+      keyMarker = page.getNextKeyMarker().getName();
+      offset = end;
+      assertTrue(pages <= expectedAll.size() + 2, "Ver loop " + label);
+    }
+  }
+
+  private static List<LogicalEntry> computeIndependentLogicalEntries(
+      String[] sortedCorpus, String prefix, String delimiter, String lowerBound) {
+    List<LogicalEntry> entries = new ArrayList<>();
+    Map<String, LogicalEntry> seenPrefixes = new LinkedHashMap<>();
+    for (String key : sortedCorpus) {
+      if (!key.startsWith(prefix)) {
+        continue;
+      }
+      if (!lowerBound.isEmpty() && key.compareTo(lowerBound) <= 0) {
+        continue;
+      }
+      String rel = key.substring(prefix.length());
+      int delimIdx = delimiter.isEmpty() ? -1 : rel.indexOf(delimiter);
+      if (delimIdx >= 0) {
+        String cp = prefix + rel.substring(0, delimIdx) + delimiter;
+        if (!lowerBound.isEmpty() && lowerBound.startsWith(cp)) {
+          continue;
+        }
+        if (!seenPrefixes.containsKey(cp)) {
+          LogicalEntry entry = new LogicalEntry(true, cp, key);
+          seenPrefixes.put(cp, entry);
+          entries.add(entry);
+        }
+      } else {
+        entries.add(new LogicalEntry(false, key, key));
+      }
+    }
+    return entries;
+  }
+
+  private static void assertPageMatches(List<LogicalEntry> expectedPage, List<KeyMetadata> actualKeys,
+      List<CommonPrefix> actualPrefixes, String label) {
+    List<String> expKeys = new ArrayList<>();
+    List<String> expPrefixes = new ArrayList<>();
+    for (LogicalEntry e : expectedPage) {
+      if (e.isPrefix) {
+        expPrefixes.add(e.name);
+      } else {
+        expKeys.add(e.name);
+      }
+    }
+    List<String> actKeys = new ArrayList<>();
+    actualKeys.forEach(k -> actKeys.add(k.getKey().getName()));
+    List<String> actPrefixes = new ArrayList<>();
+    actualPrefixes.forEach(p -> actPrefixes.add(p.getPrefix().getName()));
+    assertEquals(expKeys, actKeys, "Page keys mismatch: " + label);
+    assertEquals(expPrefixes, actPrefixes, "Page prefixes mismatch: " + label);
+  }
+
+  private static final class LogicalEntry {
+    private final boolean isPrefix;
+    private final String name;
+    private final String firstKey;
+
+    private LogicalEntry(boolean isPrefix, String name, String firstKey) {
+      this.isPrefix = isPrefix;
+      this.name = name;
+      this.firstKey = firstKey;
     }
   }
 

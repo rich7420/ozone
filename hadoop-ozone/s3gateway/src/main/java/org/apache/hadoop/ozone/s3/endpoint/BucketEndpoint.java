@@ -109,19 +109,27 @@ public class BucketEndpoint extends BucketOperationHandler {
     }
   }
 
+  private enum ListApiVariant {
+    V1, V2, VERSIONS
+  }
+
   @Override
   Response handleGetRequest(S3RequestContext context, String bucketName) throws IOException, OS3Exception {
-    if (isListObjectVersions()) {
+    final ListApiVariant variant = isListObjectVersions()
+        ? ListApiVariant.VERSIONS
+        : (queryParams().getInt(QueryParams.LIST_TYPE, 1) == 2 ? ListApiVariant.V2 : ListApiVariant.V1);
+    final boolean listV2 = variant == ListApiVariant.V2;
+    if (variant == ListApiVariant.VERSIONS) {
       context.setAction(S3GAction.LIST_OBJECT_VERSIONS);
     }
-    final String continueToken = isListObjectVersions() ? null : queryParams().get(QueryParams.CONTINUATION_TOKEN);
+    final String continueToken = listV2 ? queryParams().get(QueryParams.CONTINUATION_TOKEN) : null;
     final String delimiter = queryParams().containsKey(QueryParams.DELIMITER) ?
         queryParams().get(QueryParams.DELIMITER) : null;
     final String encodingType = queryParams().get(QueryParams.ENCODING_TYPE);
-    final String marker = getListMarker();
+    final String marker = listV2 ? null : getListMarker();
     int maxKeys = queryParams().getInt(QueryParams.MAX_KEYS, 1000);
     String prefix = queryParams().get(QueryParams.PREFIX, "");
-    String startAfter = isListObjectVersions() ? null : queryParams().get(QueryParams.START_AFTER);
+    final String startAfter = listV2 ? queryParams().get(QueryParams.START_AFTER) : null;
     boolean includeOwner = shouldIncludeOwnerInListResponse();
     Iterator<? extends OzoneKey> ozoneKeyIterator = null;
     // AWS S3 treats an empty continuation-token as no token: list from the
@@ -130,17 +138,15 @@ public class BucketEndpoint extends BucketOperationHandler {
         ? null : ContinueToken.decodeFromString(continueToken);
     OzoneBucket bucket = null;
 
+    // Lower-bound key used to start the listing: continuation-token (V2) > start-after (V2) / marker (V1, Versions).
+    final String lowerBound = startAfter != null ? startAfter : marker;
+
     try {
       maxKeys = validateMaxKeys(maxKeys);
 
-      // Assign marker to startAfter. for the compatibility of aws api v1
-      if (startAfter == null && marker != null) {
-        startAfter = marker;
-      }
-
       // If continuation token and start after both are provided, then we
       // ignore start After
-      String prevKey = decodedToken != null ? decodedToken.getLastKey() : startAfter;
+      String prevKey = decodedToken != null ? decodedToken.getLastKey() : lowerBound;
 
       bucket = context.getBucket(bucketName);
       S3Owner.verifyBucketOwnerCondition(getHeaders(), bucketName, bucket.getOwner());
@@ -159,27 +165,31 @@ public class BucketEndpoint extends BucketOperationHandler {
     if (encodingType != null && !encodingType.equals(ENCODING_TYPE)) {
       throw S3ErrorTable.newError(S3ErrorTable.INVALID_ARGUMENT, encodingType);
     }
-    // If you specify the encoding-type request parameter,should return
-    // encoded key name values in the following response elements: Delimiter, Prefix, Key, and StartAfter
+    // If you specify the encoding-type request parameter, return encoded key name values
+    // in Delimiter, Prefix, Key, StartAfter, Marker, and NextMarker.
     //
     // For detail refer:
     // https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html#AmazonS3-ListObjectsV2-response-EncodingType
     ListObjectResponse response = new ListObjectResponse();
+    response.setEncodingType(encodingType);
     // AWS omits Delimiter from the response when the client passes delimiter= or does not specify delimiter at all.
     if (StringUtils.isNotEmpty(delimiter)) {
       response.setDelimiter(EncodingTypeObject.createNullable(delimiter, encodingType));
     }
     response.setName(bucketName);
     response.setPrefix(EncodingTypeObject.createNullable(prefix, encodingType));
-    response.setMarker(marker == null ? "" : marker);
     response.setMaxKeys(maxKeys);
-    response.setEncodingType(encodingType);
     response.setTruncated(false);
-    response.setContinueToken(continueToken);
-    response.setStartAfter(EncodingTypeObject.createNullable(startAfter, encodingType));
+    if (listV2) {
+      response.setContinueToken(continueToken);
+      response.setStartAfter(EncodingTypeObject.createNullable(startAfter, encodingType));
+    } else {
+      response.setMarker(marker == null ? "" : marker);
+    }
 
-    String effectiveStartAfter = decodedToken != null ? null : startAfter;
+    String effectiveStartAfter = decodedToken != null ? null : lowerBound;
     String prevDir = getPreviousDirectory(decodedToken, prefix, delimiter);
+    String lastV1Entry = null;
     String lastMarkerKey = null;
     String lastCursorKey = null;
     boolean truncated = false;
@@ -203,7 +213,7 @@ public class BucketEndpoint extends BucketOperationHandler {
               continue;
             }
             String commonPrefix = prefix + dirName + delimiter;
-            // AWS omits common prefixes at or before start-after; startAfter also holds marker and key-marker.
+            // AWS omits common prefixes at or before start-after; lowerBound also holds marker and key-marker.
             if (StringUtils.startsWith(effectiveStartAfter, commonPrefix)) {
               prevDir = dirName;
               continue;
@@ -214,12 +224,14 @@ public class BucketEndpoint extends BucketOperationHandler {
             }
             prevDir = dirName;
             response.addPrefix(EncodingTypeObject.createNullable(commonPrefix, encodingType));
+            lastV1Entry = commonPrefix;
           } else {
             if (count == maxKeys) {
               truncated = true;
               break;
             }
             addKey(response, next, includeOwner);
+            lastV1Entry = next.getName();
           }
           count++;
           lastMarkerKey = next.getName();
@@ -230,14 +242,8 @@ public class BucketEndpoint extends BucketOperationHandler {
       }
     }
 
-    response.setKeyCount(count);
-
-    if (truncated && lastMarkerKey != null) {
-      response.setTruncated(true);
-      ContinueToken nextToken = new ContinueToken(lastCursorKey, prevDir);
-      response.setNextToken(nextToken.encodeToString());
-      // Set nextMarker to be lastMarkerKey for compatibility with AWS API v1 and ListObjectVersions.
-      response.setNextMarker(lastMarkerKey);
+    if (truncated) {
+      applyPaginationMetadata(response, variant, lastV1Entry, lastMarkerKey, lastCursorKey, prevDir);
     } else {
       response.setTruncated(false);
     }
@@ -247,8 +253,28 @@ public class BucketEndpoint extends BucketOperationHandler {
     getMetrics().incListKeyCount(keyCount);
     context.getPerf().appendCount(keyCount);
     context.getPerf().appendOpLatencyNanos(opLatencyNs);
-    response.setKeyCount(keyCount);
+    if (listV2) {
+      response.setKeyCount(keyCount);
+    }
     return Response.ok(toListResult(response)).build();
+  }
+
+  private static void applyPaginationMetadata(ListObjectResponse response, ListApiVariant variant,
+      String lastV1Entry, String lastMarkerKey, String lastCursorKey, String prevDir) {
+    if (variant == ListApiVariant.V2 && lastCursorKey != null) {
+      response.setTruncated(true);
+      response.setNextToken(new ContinueToken(lastCursorKey, prevDir).encodeToString());
+    } else if (variant == ListApiVariant.V1 && lastV1Entry != null) {
+      response.setTruncated(true);
+      // Return the last logical entry (key or common prefix) on truncated V1 pages, including
+      // delimiter-less pages for compatibility with existing SDK callers.
+      response.setNextMarker(lastV1Entry);
+    } else if (variant == ListApiVariant.VERSIONS && lastMarkerKey != null) {
+      response.setTruncated(true);
+      response.setNextMarker(lastMarkerKey);
+    } else {
+      response.setTruncated(false);
+    }
   }
 
   private static String getPreviousDirectory(ContinueToken token, String prefix, String delimiter) {

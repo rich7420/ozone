@@ -45,13 +45,14 @@ public class ListObjectResponse {
   private EncodingTypeObject prefix;
 
   @XmlElement(name = "Marker")
-  private String marker;
+  @XmlJavaTypeAdapter(ObjectKeyNameAdapter.class)
+  private EncodingTypeObject marker;
 
   @XmlElement(name = "MaxKeys")
   private int maxKeys;
 
   @XmlElement(name = "KeyCount")
-  private int keyCount;
+  private Integer keyCount;
 
   @XmlJavaTypeAdapter(ObjectKeyNameAdapter.class)
   @XmlElement(name = "Delimiter")
@@ -67,7 +68,8 @@ public class ListObjectResponse {
   private String nextToken;
 
   @XmlElement(name = "NextMarker")
-  private String nextMarker;
+  @XmlJavaTypeAdapter(ObjectKeyNameAdapter.class)
+  private EncodingTypeObject nextMarker;
 
   @XmlElement(name = "ContinuationToken")
   private String continueToken;
@@ -99,11 +101,11 @@ public class ListObjectResponse {
   }
 
   public String getMarker() {
-    return marker;
+    return marker == null ? null : marker.getName();
   }
 
   public void setMarker(String marker) {
-    this.marker = marker;
+    this.marker = EncodingTypeObject.createNullable(marker, encodingType);
   }
 
   public int getMaxKeys() {
@@ -128,6 +130,12 @@ public class ListObjectResponse {
 
   public void setEncodingType(String encodingType) {
     this.encodingType = encodingType;
+    if (marker != null) {
+      marker = EncodingTypeObject.createNullable(marker.getName(), encodingType);
+    }
+    if (nextMarker != null) {
+      nextMarker = EncodingTypeObject.createNullable(nextMarker.getName(), encodingType);
+    }
   }
 
   public boolean isTruncated() {
@@ -181,7 +189,7 @@ public class ListObjectResponse {
   }
 
   public int getKeyCount() {
-    return keyCount;
+    return keyCount == null ? 0 : keyCount;
   }
 
   public void setKeyCount(int keyCount) {
@@ -189,11 +197,11 @@ public class ListObjectResponse {
   }
 
   public void setNextMarker(String nextMarker) {
-    this.nextMarker = nextMarker;
+    this.nextMarker = EncodingTypeObject.createNullable(nextMarker, encodingType);
   }
 
   public String getNextMarker() {
-    return nextMarker;
+    return nextMarker == null ? null : nextMarker.getName();
   }
 
   public void setStartAfter(EncodingTypeObject startAfter) {
