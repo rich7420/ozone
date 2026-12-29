@@ -199,7 +199,7 @@ public final class StringToSignProducer {
    * Parses a raw RFC 3986 query string into ordered {@code (name, value)} pairs,
    * preserving duplicates and percent-decoding each component exactly once.
    */
-  static List<Map.Entry<String, String>> parseRawQueryParameters(String rawQuery) {
+  public static List<Map.Entry<String, String>> parseRawQueryParameters(String rawQuery) {
     if (rawQuery == null || rawQuery.isEmpty()) {
       return Collections.emptyList();
     }
@@ -225,7 +225,7 @@ public final class StringToSignProducer {
   }
 
   static String percentDecode(String raw) {
-    if (raw == null || raw.indexOf('%') < 0) {
+    if (raw == null || (raw.indexOf('%') < 0 && raw.indexOf('+') < 0)) {
       return raw;
     }
     ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length());
@@ -233,7 +233,12 @@ public final class StringToSignProducer {
     int i = 0;
     while (i < len) {
       char c = raw.charAt(i);
-      if (c == '%') {
+      if (c == '+') {
+        // Match application/x-www-form-urlencoded (and JAX-RS @QueryParam) so
+        // signed query values always match what S3/STS endpoints execute.
+        out.write(' ');
+        i++;
+      } else if (c == '%') {
         if (i + 2 >= len) {
           throw new IllegalArgumentException("Incomplete percent-encoding in query parameter");
         }
@@ -445,12 +450,9 @@ public final class StringToSignProducer {
         int hi = hexDigit(segment.charAt(i + 1));
         int lo = hexDigit(segment.charAt(i + 2));
         if (hi >= 0 && lo >= 0) {
-          int b = (hi << 4) | lo;
-          if (isUnreservedAscii(b)) {
-            out.append((char) b);
-          } else {
-            appendPercentHex(out, b);
-          }
+          // Preserve valid wire percent-escapes verbatim (e.g. %2e, %2f, %2F),
+          // matching AWS SDK v2 and botocore S3 SigV4 signers.
+          out.append(segment, i, i + 3);
           i += 3;
           continue;
         }

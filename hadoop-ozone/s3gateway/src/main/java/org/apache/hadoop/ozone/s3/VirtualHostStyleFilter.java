@@ -34,8 +34,6 @@ import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.container.ContainerRequestFilter;
 import javax.ws.rs.container.PreMatching;
 import javax.ws.rs.core.HttpHeaders;
-import javax.ws.rs.core.MultivaluedMap;
-import javax.ws.rs.core.UriBuilder;
 import javax.ws.rs.ext.Provider;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
@@ -100,18 +98,54 @@ public class VirtualHostStyleFilter implements ContainerRequestFilter {
       LOG.debug("Bucket name is {}", bucketName);
 
       URI baseURI = requestContext.getUriInfo().getBaseUri();
-      String currentPath = requestContext.getUriInfo().getPath();
-      String newPath = bucketName;
-      MultivaluedMap<String, String> queryParams = requestContext.getUriInfo()
-          .getQueryParameters();
-      UriBuilder requestAddrBuilder = UriBuilder.fromUri(baseURI).path(newPath);
-      if (currentPath != null) {
-        requestAddrBuilder.path(currentPath);
-      }
-      queryParams.forEach((k, v) -> requestAddrBuilder.queryParam(k,
-          v.toArray()));
-      URI requestAddr = requestAddrBuilder.build();
+      URI requestUri = requestContext.getUriInfo().getRequestUri();
+      URI requestAddr = buildPathStyleUri(baseURI, requestUri,
+          requestContext.getUriInfo().getPath(false), bucketName, host);
       requestContext.setRequestUri(baseURI, requestAddr);
+    }
+  }
+
+  private URI buildPathStyleUri(URI baseURI, URI requestUri, String rawFallbackPath,
+      String bucketName, String host) {
+    String rawBasePath = baseURI.getRawPath() == null ? "" : baseURI.getRawPath();
+    String basePrefix = rawBasePath.endsWith("/")
+        ? rawBasePath.substring(0, rawBasePath.length() - 1) : rawBasePath;
+
+    String rawSuffix;
+    if (requestUri != null && requestUri.getRawPath() != null) {
+      String rawPath = requestUri.getRawPath();
+      if (!rawBasePath.isEmpty() && rawPath.startsWith(rawBasePath)) {
+        rawSuffix = rawPath.substring(rawBasePath.length());
+      } else {
+        rawSuffix = rawPath;
+      }
+    } else {
+      rawSuffix = rawFallbackPath == null ? "" : rawFallbackPath;
+    }
+    if (rawSuffix.startsWith("/")) {
+      rawSuffix = rawSuffix.substring(1);
+    }
+
+    String rewrittenRawPath = rawSuffix.isEmpty()
+        ? basePrefix + "/" + bucketName
+        : basePrefix + "/" + bucketName + "/" + rawSuffix;
+    String rawQuery = requestUri != null ? requestUri.getRawQuery() : null;
+
+    StringBuilder rewritten = new StringBuilder();
+    if (baseURI.getScheme() != null) {
+      rewritten.append(baseURI.getScheme()).append(':');
+    }
+    if (baseURI.getRawAuthority() != null) {
+      rewritten.append("//").append(baseURI.getRawAuthority());
+    }
+    rewritten.append(rewrittenRawPath);
+    if (rawQuery != null) {
+      rewritten.append('?').append(rawQuery);
+    }
+    try {
+      return URI.create(rewritten.toString());
+    } catch (IllegalArgumentException e) {
+      throw getException("Host {" + host + "} is in invalid format");
     }
   }
 

@@ -40,6 +40,14 @@ public class S3GatewayHttpServer extends BaseHttpServer {
   static final String LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE =
       "org.apache.hadoop.ozone.s3.localAuthVerifier";
 
+  /**
+   * Explicit fail-closed marker paired with {@link #LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE} so
+   * {@link AuthorizationFilter} rejects requests if local auth was requested but the
+   * verifier attribute is missing or misconfigured.
+   */
+  static final String LOCAL_S3_AUTH_REQUIRED_ATTRIBUTE =
+      "org.apache.hadoop.ozone.s3.localAuthRequired";
+
   public S3GatewayHttpServer(MutableConfigurationSource conf, String name)
       throws IOException {
     this(conf, name, null);
@@ -51,6 +59,7 @@ public class S3GatewayHttpServer extends BaseHttpServer {
     if (isEnabled()) {
       WeldCdiIntegration.enable(getWebAppContext(), name);
       if (localAuthVerifier != null) {
+        getWebAppContext().setAttribute(LOCAL_S3_AUTH_REQUIRED_ATTRIBUTE, Boolean.TRUE);
         getWebAppContext().setAttribute(LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE, localAuthVerifier);
       }
     }

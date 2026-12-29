@@ -418,9 +418,9 @@ public class OzoneLocal extends GenericCli {
         throw new IllegalArgumentException("Option --bucket requires S3 Gateway to be enabled.");
       }
       Path resolvedEndpointFile = resolveEndpointFile();
-      boolean explicitAccessKey = isOptionMatched("--access-key") || isEnvSet(ENV_ACCESS_KEY);
+      boolean explicitAccessKey = s3gEnabled && (isOptionMatched("--access-key") || isEnvSet(ENV_ACCESS_KEY));
       ResolvedSecret resolvedSecret = resolveSecretKey();
-      if (!s3AuthEnabled && resolvedSecret.explicit) {
+      if (s3gEnabled && !s3AuthEnabled && resolvedSecret.explicit) {
         throw new IllegalArgumentException(
             "Options --secret-key / --secret-key-file cannot be combined with --no-s3-auth.");
       }
@@ -458,6 +458,10 @@ public class OzoneLocal extends GenericCli {
       }
       if (cliSecretFile) {
         return new ResolvedSecret(readSecretKeyFile(secretKeyFile, "--secret-key-file"), true);
+      }
+      if (!s3gEnabled || !s3AuthEnabled) {
+        // Ignore inherited environment secret variables when S3G or local S3 auth is disabled.
+        return new ResolvedSecret(LocalOzoneClusterConfig.LOCAL_S3_SECRET_KEY, false);
       }
       String envSecret = envValue(ENV_SECRET_KEY);
       String envSecretFile = envValue(ENV_SECRET_KEY_FILE);

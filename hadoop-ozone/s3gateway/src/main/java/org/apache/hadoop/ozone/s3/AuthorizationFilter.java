@@ -20,6 +20,7 @@ package org.apache.hadoop.ozone.s3;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.ACCESS_DENIED;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INTERNAL_ERROR;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_ARGUMENT;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.PAYLOAD_TOO_LARGE;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.S3_AUTHINFO_CREATION_ERROR;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.X_AMZ_CONTENT_SHA256_MISMATCH;
 import static org.apache.hadoop.ozone.s3.util.S3Consts.X_AMZ_CONTENT_SHA256;
@@ -34,6 +35,8 @@ import java.io.SequenceInputStream;
 import java.net.URI;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 import javax.annotation.Priority;
 import javax.inject.Inject;
@@ -164,12 +167,16 @@ public class AuthorizationFilter implements ContainerRequestFilter {
 
     String method = context.getMethod();
     boolean isPost = "POST".equalsIgnoreCase(method);
-    boolean isPut = "PUT".equalsIgnoreCase(method);
+    boolean isObjectOrPartPut = isObjectOrMultipartPartPut(context, method, resource);
     int maxBufferBytes = isPost ? MAX_BUFFERED_POST_HASH_BYTES : MAX_BUFFERED_PUT_HASH_BYTES;
 
     Long declaredContentLength = parseNonNegativeContentLength(context.getHeaderString(HttpHeaders.CONTENT_LENGTH));
-    if (isPut && declaredContentLength != null && declaredContentLength > maxBufferBytes) {
-      return;
+    if (declaredContentLength != null && declaredContentLength > maxBufferBytes) {
+      if (isObjectOrPartPut) {
+        return;
+      }
+      throw S3ErrorTable.newError(PAYLOAD_TOO_LARGE, resource)
+          .withMessage("Control request body exceeds maximum verifiable size of " + maxBufferBytes + " bytes.");
     }
 
     InputStream entityStream = context.getEntityStream();
@@ -198,16 +205,69 @@ public class AuthorizationFilter implements ContainerRequestFilter {
 
     byte[] bufferedBytes = buffer.toByteArray();
     if (exceededBuffer) {
-      context.setEntityStream(new SequenceInputStream(new ByteArrayInputStream(bufferedBytes), entityStream));
-      return;
+      if (isObjectOrPartPut) {
+        context.setEntityStream(new SequenceInputStream(new ByteArrayInputStream(bufferedBytes), entityStream));
+        return;
+      }
+      throw S3ErrorTable.newError(PAYLOAD_TOO_LARGE, resource)
+          .withMessage("Control request body exceeds maximum verifiable size of " + maxBufferBytes + " bytes.");
     }
 
     context.setEntityStream(new ByteArrayInputStream(bufferedBytes));
-    // Preserve endpoint Content-Length validation when a PUT body was truncated.
-    if (isPut && declaredContentLength != null && bufferedBytes.length != declaredContentLength) {
+    // Preserve endpoint Content-Length validation when an object/part PUT body was truncated.
+    if (isObjectOrPartPut && declaredContentLength != null && bufferedBytes.length != declaredContentLength) {
       return;
     }
     verifyDigestMatch(bufferedBytes, payloadHash, resource);
+  }
+
+  /**
+   * Returns {@code true} only for PUT requests routed to {@code ObjectEndpoint} object/part
+   * writes whose single-chunk SHA-256 is verified by {@code S3ObjectWriteGuard}. All other
+   * requests (POST control XML, bucket creation, bucket/object subresource PUTs) are bounded
+   * and verified inside this filter.
+   */
+  private static boolean isObjectOrMultipartPartPut(
+      ContainerRequestContext context, String method, String rawPath) {
+    if (!"PUT".equalsIgnoreCase(method)) {
+      return false;
+    }
+    UriInfo uriInfo = context.getUriInfo();
+    URI requestUri = uriInfo != null ? uriInfo.getRequestUri() : null;
+    String rawQuery = requestUri != null ? requestUri.getRawQuery() : null;
+    if (rawQuery != null && !rawQuery.isEmpty()) {
+      List<Map.Entry<String, String>> params;
+      try {
+        params = StringToSignProducer.parseRawQueryParameters(rawQuery);
+      } catch (IllegalArgumentException ignored) {
+        return false;
+      }
+      boolean hasPartNumber = false;
+      boolean hasUploadId = false;
+      for (Map.Entry<String, String> entry : params) {
+        String key = entry.getKey();
+        if ("partNumber".equals(key)) {
+          hasPartNumber = true;
+        } else if ("uploadId".equals(key)) {
+          hasUploadId = true;
+        } else if (!key.startsWith("X-Amz-")) {
+          return false;
+        }
+      }
+      if (!hasPartNumber || !hasUploadId) {
+        return false;
+      }
+    }
+    if (rawPath == null || rawPath.isEmpty() || "/".equals(rawPath)) {
+      return false;
+    }
+    String trimmed = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
+    int slash = trimmed.indexOf('/');
+    if (slash > 0 && slash < trimmed.length() - 1) {
+      return true;
+    }
+    OzoneConfiguration conf = OzoneConfigurationHolder.configuration();
+    return conf != null && conf.getTrimmedStrings(S3GatewayConfigKeys.OZONE_S3G_DOMAIN_NAME).length > 0;
   }
 
   private static void verifyDigestMatch(byte[] body, String expectedHex, String resource)
@@ -240,15 +300,24 @@ public class AuthorizationFilter implements ContainerRequestFilter {
     return requestUri != null ? requestUri.getRawPath() : null;
   }
 
-  private LocalS3AuthVerifier resolveLocalAuthVerifier() {
+  private LocalS3AuthVerifier resolveLocalAuthVerifier() throws OS3Exception {
     if (localAuthVerifierOverride != null) {
       return localAuthVerifierOverride;
     }
     if (servletContext == null) {
       return null;
     }
+    boolean authRequired = Boolean.TRUE.equals(
+        servletContext.getAttribute(S3GatewayHttpServer.LOCAL_S3_AUTH_REQUIRED_ATTRIBUTE));
     Object attr = servletContext.getAttribute(S3GatewayHttpServer.LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE);
-    return attr instanceof LocalS3AuthVerifier ? (LocalS3AuthVerifier) attr : null;
+    if (attr instanceof LocalS3AuthVerifier) {
+      return (LocalS3AuthVerifier) attr;
+    }
+    if (authRequired || attr != null) {
+      throw S3ErrorTable.newError(INTERNAL_ERROR)
+          .withMessage("Local S3 authentication is enabled but its verifier is missing or invalid.");
+    }
+    return null;
   }
 
   @VisibleForTesting
@@ -264,6 +333,11 @@ public class AuthorizationFilter implements ContainerRequestFilter {
   @VisibleForTesting
   public void setLocalAuthVerifier(LocalS3AuthVerifier localAuthVerifier) {
     this.localAuthVerifierOverride = localAuthVerifier;
+  }
+
+  @VisibleForTesting
+  void setServletContext(ServletContext servletContext) {
+    this.servletContext = servletContext;
   }
 
   @VisibleForTesting

@@ -59,6 +59,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.stream.Stream;
+import javax.servlet.ServletContext;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.core.MultivaluedHashMap;
@@ -67,6 +68,7 @@ import javax.ws.rs.core.UriInfo;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
+import org.apache.hadoop.ozone.s3.exception.OS3Exception;
 import org.apache.hadoop.ozone.s3.signature.AWSSignatureProcessor;
 import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.hadoop.ozone.s3.signature.SignatureInfo;
@@ -432,6 +434,87 @@ public class TestAuthorizationFilter {
     } finally {
       OzoneConfigurationHolder.resetConfiguration();
     }
+  }
+
+  @Test
+  void testLocalAuthRejectsOversizeControlPayloadsAndMissingRequiredVerifier() throws Exception {
+    LocalS3AuthVerifier verifier = new LocalS3AuthVerifier("localadmin", "s3cret!", "us-east-1");
+    String scope = CURDATE + "/us-east-1/s3/aws4_request";
+    String dummySha = sha256Hex("small".getBytes(StandardCharsets.UTF_8), 0, 5);
+
+    // Oversize POST ?delete (> 2 MiB) must be rejected with PayloadTooLarge rather than skipping verification.
+    String postCanonical = "POST\n/bucket1\ndelete=\n"
+        + "host:localhost:9878\nx-amz-content-sha256:" + dummySha + "\nx-amz-date:" + DATETIME + "\n\n"
+        + "host;x-amz-content-sha256;x-amz-date\n" + dummySha;
+    String postSig = Hex.encodeHexString(hmac(signingKey("s3cret!", CURDATE, "us-east-1", "s3"),
+        "AWS4-HMAC-SHA256\n" + DATETIME + "\n" + scope + "\n" + StringToSignProducer.hash(postCanonical)));
+    String postAuth = "AWS4-HMAC-SHA256 Credential=localadmin/" + scope
+        + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + postSig;
+
+    ContainerRequestContext largePost = setupContext("POST", postAuth, "", "localhost:9878",
+        dummySha, DATETIME, "application/xml", "/bucket1?delete");
+    when(largePost.getHeaderString(X_AMZ_CONTENT_SHA256)).thenReturn(dummySha);
+    when(largePost.getEntityStream()).thenReturn(new ByteArrayInputStream(new byte[(2 * 1024 * 1024) + 16]));
+    AuthorizationFilter filter = new AuthorizationFilter();
+    AWSSignatureProcessor postProc = new AWSSignatureProcessor();
+    postProc.setContext(largePost);
+    filter.setSignatureParser(postProc);
+    filter.setSignatureInfo(new SignatureInfo());
+    filter.setLocalAuthVerifier(verifier);
+    WebApplicationException postEx = assertThrows(WebApplicationException.class, () -> filter.filter(largePost));
+    assertEquals(HTTP_BAD_REQUEST, postEx.getResponse().getStatus());
+    assertEquals(PAYLOAD_TOO_LARGE.getCode(), ((OS3Exception) postEx.getCause()).getCode());
+
+    // Oversize control PUT /bucket1?lifecycle (> 256 KiB) must also be rejected with PayloadTooLarge.
+    String putCanonical = "PUT\n/bucket1\nlifecycle=\n"
+        + "host:localhost:9878\nx-amz-content-sha256:" + dummySha + "\nx-amz-date:" + DATETIME + "\n\n"
+        + "host;x-amz-content-sha256;x-amz-date\n" + dummySha;
+    String putSig = Hex.encodeHexString(hmac(signingKey("s3cret!", CURDATE, "us-east-1", "s3"),
+        "AWS4-HMAC-SHA256\n" + DATETIME + "\n" + scope + "\n" + StringToSignProducer.hash(putCanonical)));
+    String putAuth = "AWS4-HMAC-SHA256 Credential=localadmin/" + scope
+        + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + putSig;
+    ContainerRequestContext largeControlPut = setupContext("PUT", putAuth, "", "localhost:9878",
+        dummySha, DATETIME, "application/xml", "/bucket1?lifecycle");
+    when(largeControlPut.getHeaderString(X_AMZ_CONTENT_SHA256)).thenReturn(dummySha);
+    when(largeControlPut.getHeaderString("Content-Length")).thenReturn(String.valueOf(300 * 1024));
+    AWSSignatureProcessor putProc = new AWSSignatureProcessor();
+    putProc.setContext(largeControlPut);
+    filter.setSignatureParser(putProc);
+    filter.setSignatureInfo(new SignatureInfo());
+    WebApplicationException putEx = assertThrows(WebApplicationException.class, () -> filter.filter(largeControlPut));
+    assertEquals(HTTP_BAD_REQUEST, putEx.getResponse().getStatus());
+    assertEquals(PAYLOAD_TOO_LARGE.getCode(), ((OS3Exception) putEx.getCause()).getCode());
+
+    // Large object PUT /bucket1/big-key (> 256 KiB) passes through for S3ObjectWriteGuard streaming verification.
+    String objCanonical = "PUT\n/bucket1/big-key\n\n"
+        + "host:localhost:9878\nx-amz-content-sha256:" + dummySha + "\nx-amz-date:" + DATETIME + "\n\n"
+        + "host;x-amz-content-sha256;x-amz-date\n" + dummySha;
+    String objSig = Hex.encodeHexString(hmac(signingKey("s3cret!", CURDATE, "us-east-1", "s3"),
+        "AWS4-HMAC-SHA256\n" + DATETIME + "\n" + scope + "\n" + StringToSignProducer.hash(objCanonical)));
+    String objAuth = "AWS4-HMAC-SHA256 Credential=localadmin/" + scope
+        + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + objSig;
+    ContainerRequestContext largeObjPut = setupContext("PUT", objAuth, "", "localhost:9878",
+        dummySha, DATETIME, "application/octet-stream", "/bucket1/big-key");
+    when(largeObjPut.getHeaderString(X_AMZ_CONTENT_SHA256)).thenReturn(dummySha);
+    when(largeObjPut.getHeaderString("Content-Length")).thenReturn(String.valueOf(300 * 1024));
+    AWSSignatureProcessor objProc = new AWSSignatureProcessor();
+    objProc.setContext(largeObjPut);
+    filter.setSignatureParser(objProc);
+    filter.setSignatureInfo(new SignatureInfo());
+    filter.filter(largeObjPut);
+    verify(largeObjPut).setProperty(eq(VerifiedLocalS3Request.REQUEST_PROPERTY), any(VerifiedLocalS3Request.class));
+
+    // Fail-closed: if LOCAL_S3_AUTH_REQUIRED_ATTRIBUTE is set without a valid verifier, reject with 500.
+    AuthorizationFilter missingVerifierFilter = new AuthorizationFilter();
+    ServletContext brokenCtx = mock(ServletContext.class);
+    when(brokenCtx.getAttribute(S3GatewayHttpServer.LOCAL_S3_AUTH_REQUIRED_ATTRIBUTE)).thenReturn(Boolean.TRUE);
+    when(brokenCtx.getAttribute(S3GatewayHttpServer.LOCAL_S3_AUTH_VERIFIER_ATTRIBUTE)).thenReturn(null);
+    missingVerifierFilter.setServletContext(brokenCtx);
+    missingVerifierFilter.setSignatureParser(objProc);
+    missingVerifierFilter.setSignatureInfo(new SignatureInfo());
+    WebApplicationException missingEx = assertThrows(WebApplicationException.class,
+        () -> missingVerifierFilter.filter(largeObjPut));
+    assertEquals(HTTP_INTERNAL_ERROR, missingEx.getResponse().getStatus());
   }
 
 }

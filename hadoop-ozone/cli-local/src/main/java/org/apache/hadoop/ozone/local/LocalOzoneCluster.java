@@ -1237,14 +1237,22 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       } catch (IllegalStateException ex) {
         throw new IOException(ex.getMessage() + " Pass --no-s3-auth or disable security.", ex);
       }
-      if (config.isUsingDefaultS3Credentials() && !isLoopbackHost(config.getBindHost())) {
-        LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with default local credentials. "
-            + "Set --access-key and --secret-key-file (or {}) for non-loopback bindings.",
+      if (config.isUsingDefaultS3SecretKey() && !isLoopbackHost(config.getBindHost())) {
+        LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with the public default secret key. "
+            + "Set --secret-key-file (or {}) for non-loopback bindings, and note that ozone local runs without "
+            + "Ozone security so internal OM/SCM RPC services remain unauthenticated.",
             config.getBindHost(), OzoneLocal.ENV_SECRET_KEY);
       }
-    } else if (config.hasExplicitS3Credentials() && OzoneSecurityUtil.isSecurityEnabled(conf)) {
-      throw new IOException(
-          "Explicit local S3 credentials cannot be combined with ozone.security.enabled=true.");
+    } else {
+      if (!isLoopbackHost(config.getBindHost())) {
+        LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with local S3 authentication disabled "
+            + "(--no-s3-auth) and Ozone security disabled; do not expose this runtime to untrusted networks.",
+            config.getBindHost());
+      }
+      if (config.hasExplicitS3Credentials() && OzoneSecurityUtil.isSecurityEnabled(conf)) {
+        throw new IOException(
+            "Explicit local S3 credentials cannot be combined with ozone.security.enabled=true.");
+      }
     }
   }
 

@@ -249,8 +249,8 @@ public final class LocalOzoneClusterConfig {
     return s3AccessKeyExplicit || s3SecretKeyExplicit;
   }
 
-  boolean isUsingDefaultS3Credentials() {
-    return LOCAL_S3_ACCESS_KEY.equals(s3AccessKey) && LOCAL_S3_SECRET_KEY.equals(s3SecretKey);
+  boolean isUsingDefaultS3SecretKey() {
+    return LOCAL_S3_SECRET_KEY.equals(s3SecretKey);
   }
 
   /**

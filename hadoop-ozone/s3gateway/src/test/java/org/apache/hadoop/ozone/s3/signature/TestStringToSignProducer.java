@@ -487,14 +487,34 @@ public class TestStringToSignProducer {
   @Test
   public void testRawUriCanonicalizationPreservesEncodedSlashesAndEscapes() {
     assertEquals("/bucket/a%2Fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%2Fb"));
-    assertEquals("/bucket/a%2Fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%2fb"));
+    assertEquals("/bucket/a%2fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%2fb"));
+    assertEquals("/bucket/dir/%2e/file.txt", StringToSignProducer.canonicalizeRawUri("/bucket/dir/%2e/file.txt"));
     assertEquals("/bucket/a%252Fb", StringToSignProducer.canonicalizeRawUri("/bucket/a%252Fb"));
-    assertEquals("/bucket/a%2Bb%2Ac~d/foo%20bar",
+    assertEquals("/bucket/a%2Bb%2Ac%7Ed/foo%20bar",
         StringToSignProducer.canonicalizeRawUri("/bucket/a+b*c%7Ed/foo%20bar"));
-    assertEquals("/bucket/%E9%9B%AA/%F0%9F%98%80",
+    assertEquals("/bucket/%e9%9b%aa/%f0%9f%98%80",
         StringToSignProducer.canonicalizeRawUri("/bucket/%e9%9b%aa/%f0%9f%98%80"));
     assertEquals("//bucket//key/", StringToSignProducer.canonicalizeRawUri("//bucket//key/"));
     assertEquals("/", StringToSignProducer.canonicalizeRawUri(""));
+  }
+
+  @Test
+  public void testRawQueryDecodingTreatsPlusAsSpaceMatchingJaxRs() {
+    List<Map.Entry<String, String>> plusParams = StringToSignProducer.parseRawQueryParameters("prefix=a+b");
+    List<Map.Entry<String, String>> encodedPlusParams = StringToSignProducer.parseRawQueryParameters("prefix=a%2Bb");
+    assertEquals("a b", plusParams.get(0).getValue());
+    assertEquals("a+b", encodedPlusParams.get(0).getValue());
+
+    Map<String, String> headers = new HashMap<>();
+    headers.put("host", "localhost:9878");
+    headers.put("x-amz-date", DATETIME);
+
+    String plusCanonical = StringToSignProducer.buildCanonicalRequestForRawUri(
+        "GET", "/bucket", "host;x-amz-date", headers, plusParams, UNSIGNED_PAYLOAD);
+    String encodedPlusCanonical = StringToSignProducer.buildCanonicalRequestForRawUri(
+        "GET", "/bucket", "host;x-amz-date", headers, encodedPlusParams, UNSIGNED_PAYLOAD);
+    assertEquals("prefix=a%20b", plusCanonical.split("\n")[2]);
+    assertEquals("prefix=a%2Bb", encodedPlusCanonical.split("\n")[2]);
   }
 
   @Test

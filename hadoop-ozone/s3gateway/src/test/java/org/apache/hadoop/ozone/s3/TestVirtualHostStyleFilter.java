@@ -308,4 +308,24 @@ public class TestVirtualHostStyleFilter {
         createRequestContext(host, "/mybucket/myfile");
     assertInvalidRequest(virtualHostStyleFilter, requestContext, "No matching domain");
   }
+
+  @Test
+  public void testVirtualHostStylePreservesPercentEncodedKeysAndRawQuery() throws Exception {
+    VirtualHostStyleFilter filter = new VirtualHostStyleFilter();
+    filter.setConfiguration(conf);
+
+    URI baseUri = URI.create("http://" + s3HttpAddr);
+    for (String rawPath : new String[]{"/a%2520b", "/a%20b", "/a%252Fb", "//leading"}) {
+      UriInfo uriInfo = mock(UriInfo.class);
+      when(uriInfo.getBaseUri()).thenReturn(baseUri);
+      when(uriInfo.getRequestUri()).thenReturn(URI.create("http://" + s3HttpAddr + rawPath + "?prefix=a%2Bb&k=1"));
+      ContainerRequestContext ctx = mock(ContainerRequestContext.class);
+      when(ctx.getHeaderString(HttpHeaders.HOST)).thenReturn("mybucket.localhost:9878");
+      when(ctx.getUriInfo()).thenReturn(uriInfo);
+
+      filter.filter(ctx);
+      verify(ctx).setRequestUri(baseUri,
+          URI.create("http://" + s3HttpAddr + "/mybucket" + rawPath + "?prefix=a%2Bb&k=1"));
+    }
+  }
 }

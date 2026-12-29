@@ -446,6 +446,28 @@ class TestOzoneLocal {
         .parseArgs("--no-s3-auth", "--secret-key", "a");
     assertThrows(IllegalArgumentException.class, secretWithNoAuth::resolveConfig);
 
+    // Inherited env secret variables are ignored when --no-s3-auth or --no-s3g is explicitly requested.
+    OzoneLocal.RunCommand noAuthWithEnvSecret = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_SECRET_KEY.equals(name) ? "exported-secret" : null;
+      }
+    };
+    new CommandLine(noAuthWithEnvSecret).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--no-s3-auth");
+    assertFalse(noAuthWithEnvSecret.resolveConfig().isS3AuthEnabled());
+
+    OzoneLocal.RunCommand noS3gWithMissingEnvFile = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_SECRET_KEY_FILE.equals(name)
+            ? tempDir.resolve("missing-secret-file").toString() : null;
+      }
+    };
+    new CommandLine(noS3gWithMissingEnvFile).setDefaultValueProvider(new RunCommandFallbackDefaults())
+        .parseArgs("--no-s3g");
+    assertFalse(noS3gWithMissingEnvFile.resolveConfig().isS3gEnabled());
+
     OzoneLocal.RunCommand envSecretCmd = new OzoneLocal.RunCommand() {
       @Override
       String envValue(String name) {
