@@ -79,6 +79,9 @@ public final class RatisUtil {
     final String prefix = RaftServerConfigKeys.PREFIX + ".";
     conf.getPropsMatchPrefixAndTrimPrefix(OZONE_SCM_HA_PREFIX + "." + prefix)
         .forEach((k, v) -> properties.set(prefix + k, v));
+    final String grpcPrefix = GrpcConfigKeys.PREFIX + ".";
+    conf.getPropsMatchPrefixAndTrimPrefix(OZONE_SCM_HA_PREFIX + "." + grpcPrefix)
+        .forEach((k, v) -> properties.set(grpcPrefix + k, v));
     return properties;
   }
 

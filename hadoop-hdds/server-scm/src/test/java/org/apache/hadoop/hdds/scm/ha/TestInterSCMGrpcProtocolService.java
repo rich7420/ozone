@@ -35,6 +35,7 @@ import com.google.common.collect.ImmutableList;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -43,7 +44,9 @@ import java.security.KeyStore;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
@@ -65,6 +68,9 @@ import org.apache.hadoop.hdds.utils.db.DBStore;
 import org.apache.hadoop.hdds.utils.db.TypedTable;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.ozone.test.GenericTestUtils.PortAllocator;
+import org.apache.ratis.thirdparty.io.grpc.InternalChannelz;
+import org.apache.ratis.thirdparty.io.grpc.InternalChannelz.ServerStats;
+import org.apache.ratis.thirdparty.io.grpc.InternalInstrumented;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -128,6 +134,32 @@ class TestInterSCMGrpcProtocolService {
       assertThatThrownBy(res::get).isInstanceOf(ExecutionException.class);
     } finally {
       client.close();
+      service.stop();
+    }
+  }
+
+  @Test
+  void testInterScmGrpcProtocolServiceHonorsBindHost() throws Exception {
+    int port = PortAllocator.getFreePort();
+    OzoneConfiguration conf = new OzoneConfiguration();
+    conf.setInt(ScmConfigKeys.OZONE_SCM_GRPC_PORT_KEY, port);
+    conf.set(ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY, "127.0.0.1");
+    InterSCMGrpcProtocolService service = new InterSCMGrpcProtocolService(conf, mock(StorageContainerManager.class));
+    service.start();
+    try {
+      InternalChannelz channelz = InternalChannelz.instance();
+      List<String> hosts = new ArrayList<>();
+      for (InternalInstrumented<ServerStats> grpcServer : channelz.getServers(0, 100).servers) {
+        ServerStats stats = grpcServer.getStats().get();
+        for (InternalInstrumented<InternalChannelz.SocketStats> listenSocket : stats.listenSockets) {
+          InetSocketAddress local = (InetSocketAddress) listenSocket.getStats().get().local;
+          if (local.getPort() == port) {
+            hosts.add(local.getAddress().getHostAddress());
+          }
+        }
+      }
+      assertThat(hosts).containsOnly("127.0.0.1");
+    } finally {
       service.stop();
     }
   }

@@ -20,6 +20,7 @@ package org.apache.hadoop.hdds.scm.ha;
 import static org.apache.ratis.thirdparty.io.netty.handler.ssl.SslContextBuilder.forServer;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,8 +75,13 @@ public class InterSCMGrpcProtocolService {
         ScmConfigKeys.OZONE_SCM_HA_GRPC_SERVER_PERMIT_KEEPALIVE_TIME_DEFAULT,
         TimeUnit.MILLISECONDS);
 
+    String bindHost = conf.getTrimmed(ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY);
+    NettyServerBuilder serverBuilder =
+        (bindHost != null && !bindHost.isEmpty() && !ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_DEFAULT.equals(bindHost))
+            ? NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
+            : (NettyServerBuilder) ServerBuilder.forPort(port);
     NettyServerBuilder nettyServerBuilder =
-        ((NettyServerBuilder) ServerBuilder.forPort(port))
+        serverBuilder
             .maxInboundMessageSize(OzoneConsts.OZONE_SCM_CHUNK_MAX_SIZE)
             .maxConnectionIdle(maxConnectionIdle, TimeUnit.MILLISECONDS)
             .keepAliveTime(keepAliveTime, TimeUnit.MILLISECONDS)

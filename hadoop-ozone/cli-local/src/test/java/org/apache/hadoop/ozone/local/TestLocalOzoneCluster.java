@@ -48,6 +48,9 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HA_RATIS_SERVER
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_HTTP_ENABLED_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_ADMIN_PORT;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_IPC_PORT;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_RATIS_SERVER_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_HTTP_POLICY_KEY;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_DIRS;
@@ -87,6 +90,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -555,15 +559,15 @@ class TestLocalOzoneCluster {
   void prepareConfigurationAppliesFootprintDefaultsAndPreservesUserOverrides() throws Exception {
     OzoneConfiguration conf = prepared(new OzoneConfiguration());
 
-    assertEquals(8, conf.getInt(OZONE_OM_HANDLER_COUNT_KEY, 0));
+    assertEquals(4, conf.getInt(OZONE_OM_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(OZONE_OM_READ_THREADPOOL_KEY, 0));
-    assertEquals(4, conf.getInt(OZONE_SCM_CLIENT_HANDLER_COUNT_KEY, 0));
+    assertEquals(2, conf.getInt(OZONE_SCM_CLIENT_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(OZONE_SCM_CLIENT_READ_THREADPOOL_KEY, 0));
-    assertEquals(4, conf.getInt(OZONE_SCM_BLOCK_HANDLER_COUNT_KEY, 0));
+    assertEquals(2, conf.getInt(OZONE_SCM_BLOCK_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(OZONE_SCM_BLOCK_READ_THREADPOOL_KEY, 0));
-    assertEquals(4, conf.getInt(OZONE_SCM_DATANODE_HANDLER_COUNT_KEY, 0));
+    assertEquals(2, conf.getInt(OZONE_SCM_DATANODE_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(OZONE_SCM_DATANODE_READ_THREADPOOL_KEY, 0));
-    assertEquals(2, conf.getInt(HDDS_DATANODE_HANDLER_COUNT_KEY, 0));
+    assertEquals(1, conf.getInt(HDDS_DATANODE_HANDLER_COUNT_KEY, 0));
     assertEquals(1, conf.getInt(HDDS_DATANODE_READ_THREADPOOL_KEY, 0));
     assertFalse(conf.getBoolean(OZONE_OM_S3_GPRC_SERVER_ENABLED, true));
     assertFalse(conf.getBoolean(OZONE_SCM_HTTP_ENABLED_KEY, true));
@@ -571,6 +575,13 @@ class TestLocalOzoneCluster {
     assertFalse(conf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, true));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, 0));
     assertEquals(2, conf.getInt(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, 0));
+    assertEquals(4, conf.getInt(LocalOzoneCluster.DATANODE_READ_CHUNK_THREADS_PER_VOLUME_KEY, 0));
+    assertEquals(1, conf.getInt(LocalOzoneCluster.SCM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, 0));
+    assertEquals(2, conf.getInt(LocalOzoneCluster.SCM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, 0));
+    assertEquals(1, conf.getInt(LocalOzoneCluster.OM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, 0));
+    assertEquals(2, conf.getInt(LocalOzoneCluster.OM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, 0));
+    assertEquals(1, conf.getInt(LocalOzoneCluster.DN_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, 0));
+    assertEquals(2, conf.getInt(LocalOzoneCluster.DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, 0));
     assertEquals(LocalOzoneCluster.LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT,
         conf.get(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE));
     assertEquals(LocalOzoneCluster.LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT,
@@ -1694,8 +1705,66 @@ class TestLocalOzoneCluster {
     assertPositivePort(properties, "dn.0.ratis.ipc");
     assertPositivePort(properties, "dn.0.ratis.admin");
     assertPositivePort(properties, "dn.0.ratis.server");
+    assertEquals(properties.getProperty("dn.0.ratis.ipc"), properties.getProperty("dn.0.ratis.admin"));
+    assertEquals(properties.getProperty("dn.0.ratis.ipc"), properties.getProperty("dn.0.ratis.server"));
     assertPositivePort(properties, "dn.0.ratis.datastream");
     assertPositivePort(properties, "dn.0.replication");
+  }
+
+  @Test
+  void prepareConfigurationSetsRatisBindHostsAndSharesDatanodeRatisPortAcrossRestarts() throws Exception {
+    Path dataDir = tempDir.resolve("ratis-bind-and-share");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setBindHost("127.0.0.1")
+        .setS3BindHost("0.0.0.0")
+        .build();
+
+    LocalOzoneCluster.PreparedConfiguration first = prepare(config);
+    OzoneConfiguration conf = first.getConfiguration();
+    OzoneConfiguration dnConf = first.getDatanodeConfigurations().get(0);
+
+    assertEquals("127.0.0.1", conf.get(OZONE_SCM_CLIENT_BIND_HOST_KEY));
+    assertEquals("127.0.0.1", conf.get(OZONE_OM_HTTP_BIND_HOST_KEY));
+    assertEquals("127.0.0.1", conf.get(LocalOzoneCluster.SCM_RATIS_GRPC_SERVER_HOST_KEY));
+    assertEquals("127.0.0.1", conf.get(LocalOzoneCluster.OM_RATIS_GRPC_SERVER_HOST_KEY));
+    assertEquals("127.0.0.1", dnConf.get(HDDS_DATANODE_CLIENT_BIND_HOST_KEY));
+    assertEquals("127.0.0.1", dnConf.get(LocalOzoneCluster.DN_RATIS_GRPC_SERVER_HOST_KEY));
+    assertEquals("127.0.0.1", dnConf.get(LocalOzoneCluster.DN_RATIS_GRPC_CLIENT_HOST_KEY));
+    assertEquals("127.0.0.1", dnConf.get(LocalOzoneCluster.DN_RATIS_GRPC_ADMIN_HOST_KEY));
+    assertEquals("0.0.0.0", conf.get(OZONE_S3G_HTTP_BIND_HOST_KEY));
+
+    RaftProperties scmRaftProps = RatisUtil.newRaftProperties(conf);
+    assertEquals("127.0.0.1", scmRaftProps.get("raft.grpc.server.host"));
+
+    int ratisPort = dnConf.getInt(HDDS_CONTAINER_RATIS_IPC_PORT, 0);
+    assertTrue(ratisPort > 0);
+    assertEquals(ratisPort, dnConf.getInt(HDDS_CONTAINER_RATIS_ADMIN_PORT, 0));
+    assertEquals(ratisPort, dnConf.getInt(HDDS_CONTAINER_RATIS_SERVER_PORT, 0));
+
+    // Warm restart reuses the shared Ratis port without hitting duplicate-port validation.
+    LocalOzoneCluster.PreparedConfiguration second = prepare(config);
+    OzoneConfiguration secondDnConf = second.getDatanodeConfigurations().get(0);
+    assertEquals(ratisPort, secondDnConf.getInt(HDDS_CONTAINER_RATIS_IPC_PORT, 0));
+    assertEquals(ratisPort, secondDnConf.getInt(HDDS_CONTAINER_RATIS_ADMIN_PORT, 0));
+    assertEquals(ratisPort, secondDnConf.getInt(HDDS_CONTAINER_RATIS_SERVER_PORT, 0));
+
+    // Legacy persisted port files with distinct Ratis ports remain supported on restart.
+    Path legacyDir = tempDir.resolve("legacy-distinct-ratis-ports");
+    LocalOzoneClusterConfig legacyConfig = LocalOzoneClusterConfig.builder(legacyDir).build();
+    prepare(legacyConfig);
+    Properties legacyProps = loadPortState(legacyDir);
+    int ipcPort = Integer.parseInt(legacyProps.getProperty("dn.0.ratis.ipc"));
+    int distinctAdminPort = ipcPort == 29_101 ? 29_103 : 29_101;
+    int distinctServerPort = ipcPort == 29_102 ? 29_104 : 29_102;
+    legacyProps.setProperty("dn.0.ratis.admin", Integer.toString(distinctAdminPort));
+    legacyProps.setProperty("dn.0.ratis.server", Integer.toString(distinctServerPort));
+    try (OutputStream out = Files.newOutputStream(portStateFile(legacyDir))) {
+      legacyProps.store(out, "legacy ports");
+    }
+    OzoneConfiguration legacyDnConf = prepare(legacyConfig).getDatanodeConfigurations().get(0);
+    assertEquals(ipcPort, legacyDnConf.getInt(HDDS_CONTAINER_RATIS_IPC_PORT, 0));
+    assertEquals(distinctAdminPort, legacyDnConf.getInt(HDDS_CONTAINER_RATIS_ADMIN_PORT, 0));
+    assertEquals(distinctServerPort, legacyDnConf.getInt(HDDS_CONTAINER_RATIS_SERVER_PORT, 0));
   }
 
   @Test

@@ -30,6 +30,7 @@ import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_MIN_DATANO
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_PIPELINE_CREATION;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_SAFEMODE_RULE_REFRESH_INTERVAL;
 import static org.apache.hadoop.hdds.HddsConfigKeys.HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT;
+import static org.apache.hadoop.hdds.ratis.RatisHelper.HDDS_DATANODE_RATIS_PREFIX_KEY;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_DATANODE_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.recon.ReconConfigKeys.OZONE_RECON_DATANODE_BIND_HOST_KEY;
@@ -281,11 +282,32 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String LOCAL_CONTAINER_SIZE_DEFAULT = "1GB";
   static final String LOCAL_BLOCK_SIZE_DEFAULT = "64MB";
   static final String LOCAL_MIN_FREE_SPACE_DEFAULT = "512MB";
-  static final String LOCAL_OM_HANDLER_COUNT_DEFAULT = "8";
-  static final String LOCAL_SCM_HANDLER_COUNT_DEFAULT = "4";
-  static final String LOCAL_DATANODE_HANDLER_COUNT_DEFAULT = "2";
+  static final String LOCAL_OM_HANDLER_COUNT_DEFAULT = "4";
+  static final String LOCAL_SCM_HANDLER_COUNT_DEFAULT = "2";
+  static final String LOCAL_DATANODE_HANDLER_COUNT_DEFAULT = "1";
   static final String LOCAL_RPC_READ_THREADPOOL_DEFAULT = "1";
   static final String LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT = "2";
+  static final String DATANODE_READ_CHUNK_THREADS_PER_VOLUME_KEY = "hdds.datanode.read.chunk.threads.per.volume";
+  static final String LOCAL_DATANODE_READ_CHUNK_THREADS_DEFAULT = "4";
+  static final String SCM_RATIS_GRPC_SERVER_HOST_KEY = OZONE_SCM_HA_PREFIX + ".raft.grpc.server.host";
+  static final String OM_RATIS_GRPC_SERVER_HOST_KEY = OZONE_OM_HA_PREFIX + ".raft.grpc.server.host";
+  static final String DN_RATIS_GRPC_SERVER_HOST_KEY = HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.server.host";
+  static final String DN_RATIS_GRPC_CLIENT_HOST_KEY = HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.client.host";
+  static final String DN_RATIS_GRPC_ADMIN_HOST_KEY = HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.admin.host";
+  static final String SCM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY = OZONE_SCM_HA_PREFIX + ".raft.grpc.server.boss-group.size";
+  static final String SCM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY =
+      OZONE_SCM_HA_PREFIX + ".raft.grpc.server.worker-group.size";
+  static final String OM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY = OZONE_OM_HA_PREFIX + ".raft.grpc.server.boss-group.size";
+  static final String OM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY = OZONE_OM_HA_PREFIX + ".raft.grpc.server.worker-group.size";
+  static final String DN_RATIS_GRPC_BOSS_GROUP_SIZE_KEY =
+      HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.server.boss-group.size";
+  static final String DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY =
+      HDDS_DATANODE_RATIS_PREFIX_KEY + ".raft.grpc.server.worker-group.size";
+  static final String LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT = "1";
+  static final String LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT = "2";
+  static final String WELD_EXECUTOR_THREAD_POOL_TYPE_KEY = "org.jboss.weld.executor.threadPoolType";
+  static final String WELD_EXECUTOR_THREAD_POOL_SIZE_KEY = "org.jboss.weld.executor.threadPoolSize";
+  static final String WELD_EXECUTOR_THREAD_POOL_KEEP_ALIVE_KEY = "org.jboss.weld.executor.threadPoolKeepAliveTime";
   static final String LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT = "64MB";
   static final String LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT = "8MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
@@ -434,7 +456,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     acquireDataDirLock();
     PersistedPortState persistedPorts = loadPersistedPortState();
     PortAllocator portAllocator = new PortAllocator(
-        excludedDynamicPorts(persistedPorts), config.getBindHost());
+        excludedDynamicPorts(persistedPorts), config.getBindHost(), config.getS3BindHost());
     int scmPort = configureScm(conf, persistedPorts, portAllocator);
     int omPort = configureOm(conf, persistedPorts, portAllocator);
     int s3gPort = configureS3Gateway(conf, persistedPorts, portAllocator);
@@ -708,6 +730,13 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
     conf.setIfUnset(HDDS_CONTAINER_RATIS_NUM_WRITE_CHUNK_THREADS_PER_VOLUME, LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT);
     conf.setIfUnset(HDDS_CONTAINER_RATIS_NUM_CONTAINER_OP_EXECUTORS_KEY, LOCAL_RATIS_EXECUTOR_THREADS_DEFAULT);
+    conf.setIfUnset(DATANODE_READ_CHUNK_THREADS_PER_VOLUME_KEY, LOCAL_DATANODE_READ_CHUNK_THREADS_DEFAULT);
+    conf.setIfUnset(SCM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT);
+    conf.setIfUnset(SCM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
+    conf.setIfUnset(OM_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT);
+    conf.setIfUnset(OM_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
+    conf.setIfUnset(DN_RATIS_GRPC_BOSS_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_BOSS_GROUP_SIZE_DEFAULT);
+    conf.setIfUnset(DN_RATIS_GRPC_WORKER_GROUP_SIZE_KEY, LOCAL_RATIS_GRPC_WORKER_GROUP_SIZE_DEFAULT);
     conf.setIfUnset(HDDS_DATANODE_METADATA_ROCKSDB_CACHE_SIZE, LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT);
     conf.setIfUnset(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE, LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT);
   }
@@ -887,6 +916,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         address(config.getHost(), scmHttpsPort));
     conf.set(OZONE_SCM_HTTPS_BIND_HOST_KEY, config.getBindHost());
     conf.setInt(OZONE_SCM_RATIS_PORT_KEY, scmRatisPort);
+    if (!LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getBindHost())) {
+      conf.set(SCM_RATIS_GRPC_SERVER_HOST_KEY, config.getBindHost());
+    }
     conf.setInt(OZONE_SCM_GRPC_PORT_KEY, scmGrpcPort);
     conf.setStrings(OZONE_SCM_NAMES,
         address(config.getHost(), scmDatanodePort));
@@ -926,6 +958,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         address(config.getHost(), omHttpsPort));
     conf.set(OZONE_OM_HTTPS_BIND_HOST_KEY, config.getBindHost());
     conf.setInt(OZONE_OM_RATIS_PORT_KEY, omRatisPort);
+    if (!LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getBindHost())) {
+      conf.set(OM_RATIS_GRPC_SERVER_HOST_KEY, config.getBindHost());
+    }
     conf.setInt(OZONE_OM_GRPC_PORT_KEY, omGrpcPort);
     configureOmStorage(conf);
     return omRpcPort;
@@ -960,13 +995,13 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
     // HTTPS addresses stay on port 0: the printed endpoint is HTTP, so HTTPS needs no stable port.
     conf.set(OZONE_S3G_HTTP_ADDRESS_KEY, address(config.getHost(), s3gHttpPort));
-    conf.set(OZONE_S3G_HTTP_BIND_HOST_KEY, config.getBindHost());
+    conf.set(OZONE_S3G_HTTP_BIND_HOST_KEY, config.getS3BindHost());
     conf.set(OZONE_S3G_HTTPS_ADDRESS_KEY, address(config.getHost(), 0));
-    conf.set(OZONE_S3G_HTTPS_BIND_HOST_KEY, config.getBindHost());
+    conf.set(OZONE_S3G_HTTPS_BIND_HOST_KEY, config.getS3BindHost());
     conf.set(OZONE_S3G_WEBADMIN_HTTP_ADDRESS_KEY, address(config.getHost(), s3gWebHttpPort));
-    conf.set(OZONE_S3G_WEBADMIN_HTTP_BIND_HOST_KEY, config.getBindHost());
+    conf.set(OZONE_S3G_WEBADMIN_HTTP_BIND_HOST_KEY, config.getS3BindHost());
     conf.set(OZONE_S3G_WEBADMIN_HTTPS_ADDRESS_KEY, address(config.getHost(), 0));
-    conf.set(OZONE_S3G_WEBADMIN_HTTPS_BIND_HOST_KEY, config.getBindHost());
+    conf.set(OZONE_S3G_WEBADMIN_HTTPS_BIND_HOST_KEY, config.getS3BindHost());
     return s3gHttpPort;
   }
 
@@ -1028,15 +1063,19 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     dnConf.setInt(HDDS_CONTAINER_IPC_PORT,
         reserveDatanodePort(portAllocator, persistedPorts, index,
             DATANODE_CONTAINER_IPC_PORT_KEY_SUFFIX));
-    dnConf.setInt(HDDS_CONTAINER_RATIS_IPC_PORT,
-        reserveDatanodePort(portAllocator, persistedPorts, index,
-            DATANODE_RATIS_IPC_PORT_KEY_SUFFIX));
-    dnConf.setInt(HDDS_CONTAINER_RATIS_ADMIN_PORT,
-        reserveDatanodePort(portAllocator, persistedPorts, index,
-            DATANODE_RATIS_ADMIN_PORT_KEY_SUFFIX));
-    dnConf.setInt(HDDS_CONTAINER_RATIS_SERVER_PORT,
-        reserveDatanodePort(portAllocator, persistedPorts, index,
-            DATANODE_RATIS_SERVER_PORT_KEY_SUFFIX));
+    int ratisPort = reserveDatanodePort(portAllocator, persistedPorts, index, DATANODE_RATIS_IPC_PORT_KEY_SUFFIX);
+    int ratisAdminPort = reserveSharedDatanodeRatisPort(portAllocator, persistedPorts, index,
+        DATANODE_RATIS_ADMIN_PORT_KEY_SUFFIX, ratisPort);
+    int ratisServerPort = reserveSharedDatanodeRatisPort(portAllocator, persistedPorts, index,
+        DATANODE_RATIS_SERVER_PORT_KEY_SUFFIX, ratisPort);
+    dnConf.setInt(HDDS_CONTAINER_RATIS_IPC_PORT, ratisPort);
+    dnConf.setInt(HDDS_CONTAINER_RATIS_ADMIN_PORT, ratisAdminPort);
+    dnConf.setInt(HDDS_CONTAINER_RATIS_SERVER_PORT, ratisServerPort);
+    if (!LocalOzoneClusterConfig.WILDCARD_HOST.equals(config.getBindHost())) {
+      dnConf.set(DN_RATIS_GRPC_SERVER_HOST_KEY, config.getBindHost());
+      dnConf.set(DN_RATIS_GRPC_CLIENT_HOST_KEY, config.getBindHost());
+      dnConf.set(DN_RATIS_GRPC_ADMIN_HOST_KEY, config.getBindHost());
+    }
     dnConf.setInt(HDDS_CONTAINER_RATIS_DATASTREAM_PORT,
         reserveDatanodePort(portAllocator, persistedPorts, index,
             DATANODE_RATIS_DATASTREAM_PORT_KEY_SUFFIX));
@@ -1207,6 +1246,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void startS3Gateway(OzoneConfiguration conf, Duration timeout, Duration totalTimeout) throws Exception {
+    configureLocalWeldThreadPool();
     LocalS3AuthVerifier localVerifier = createLocalS3AuthVerifier();
     Gateway gateway = new Gateway();
     // startEmbeddedForLocal(), not call(): OzoneLocal owns the shutdown hook and passes any
@@ -1217,6 +1257,18 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       return null;
     }, gateway::stop, timeout, totalTimeout);
     s3Gateway = gateway;
+  }
+
+  static void configureLocalWeldThreadPool() {
+    setSystemPropertyIfUnset(WELD_EXECUTOR_THREAD_POOL_TYPE_KEY, "FIXED_TIMEOUT");
+    setSystemPropertyIfUnset(WELD_EXECUTOR_THREAD_POOL_SIZE_KEY, "2");
+    setSystemPropertyIfUnset(WELD_EXECUTOR_THREAD_POOL_KEEP_ALIVE_KEY, "5");
+  }
+
+  private static void setSystemPropertyIfUnset(String key, String value) {
+    if (System.getProperty(key) == null) {
+      System.setProperty(key, value);
+    }
   }
 
   private LocalS3AuthVerifier createLocalS3AuthVerifier() {
@@ -1237,17 +1289,24 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       } catch (IllegalStateException ex) {
         throw new IOException(ex.getMessage() + " Pass --no-s3-auth or disable security.", ex);
       }
-      if (config.isUsingDefaultS3SecretKey() && !isLoopbackHost(config.getBindHost())) {
-        LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with the public default secret key. "
-            + "Set --secret-key-file (or {}) for non-loopback bindings, and note that ozone local runs without "
-            + "Ozone security so internal OM/SCM RPC services remain unauthenticated.",
-            config.getBindHost(), OzoneLocal.ENV_SECRET_KEY);
+      if (config.isUsingDefaultS3SecretKey() && !isLoopbackHost(config.getS3BindHost())) {
+        if (isLoopbackHost(config.getBindHost())) {
+          LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with the public default secret key. "
+              + "Set --secret-key-file (or {}) for non-loopback bindings (internal OM/SCM RPC services remain bound "
+              + "to '{}').",
+              config.getS3BindHost(), OzoneLocal.ENV_SECRET_KEY, config.getBindHost());
+        } else {
+          LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with the public default secret key. "
+              + "Set --secret-key-file (or {}) for non-loopback bindings, and note that ozone local runs without "
+              + "Ozone security so internal OM/SCM RPC services remain unauthenticated.",
+              config.getS3BindHost(), OzoneLocal.ENV_SECRET_KEY);
+        }
       }
     } else {
-      if (!isLoopbackHost(config.getBindHost())) {
+      if (!isLoopbackHost(config.getS3BindHost())) {
         LOG.warn("Local S3 Gateway is binding to non-loopback host '{}' with local S3 authentication disabled "
             + "(--no-s3-auth) and Ozone security disabled; do not expose this runtime to untrusted networks.",
-            config.getBindHost());
+            config.getS3BindHost());
       }
       if (config.hasExplicitS3Credentials() && OzoneSecurityUtil.isSecurityEnabled(conf)) {
         throw new IOException(
@@ -1907,6 +1966,24 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         datanodePortKey(index, suffix), 0);
   }
 
+  /**
+   * Shares the primary datanode Ratis port across IPC, admin, and server so Ratis binds a single gRPC listener,
+   * while still honoring distinct persisted ports from previously formatted data directories.
+   */
+  private int reserveSharedDatanodeRatisPort(PortAllocator allocator,
+      PersistedPortState persistedPorts, int index, String suffix, int primaryPort)
+      throws IOException {
+    String key = datanodePortKey(index, suffix);
+    int persisted = persistedPorts.get(key);
+    if (persisted == 0 || persisted == primaryPort) {
+      persistedPorts.set(key, primaryPort);
+      return primaryPort;
+    }
+    int port = allocator.reserve(persisted);
+    persistedPorts.set(key, port);
+    return port;
+  }
+
   private static String datanodePortKey(int index, String suffix) {
     return DATANODE_PORT_KEY_PREFIX + index + "." + suffix;
   }
@@ -2037,21 +2114,28 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     private final Set<Integer> excluded;
     private final CheckedSupplier<Integer, IOException> freePorts;
     private final String bindHost;
+    private final String secondaryBindHost;
 
     PortAllocator(Set<Integer> excluded) {
-      this(excluded, LocalOzoneClusterConfig.DEFAULT_HOST);
+      this(excluded, LocalOzoneClusterConfig.DEFAULT_HOST, null);
     }
 
     PortAllocator(Set<Integer> excluded, String bindHost) {
+      this(excluded, bindHost, null);
+    }
+
+    PortAllocator(Set<Integer> excluded, String bindHost, String secondaryBindHost) {
       this.excluded = excluded;
       this.freePorts = null;
       this.bindHost = bindHost;
+      this.secondaryBindHost = Objects.equals(bindHost, secondaryBindHost) ? null : secondaryBindHost;
     }
 
     PortAllocator(Set<Integer> excluded, CheckedSupplier<Integer, IOException> freePorts) {
       this.excluded = excluded;
       this.freePorts = freePorts;
       this.bindHost = null;
+      this.secondaryBindHost = null;
     }
 
     int reserve(int preferredPort) throws IOException {
@@ -2059,7 +2143,8 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         return reserveConfiguredPort(preferredPort);
       }
       if (freePorts == null) {
-        int candidate = nextFreePort(bindHost, port -> !excluded.contains(port) && !reserved.contains(port));
+        int candidate = nextFreePort(bindHost, secondaryBindHost,
+            port -> !excluded.contains(port) && !reserved.contains(port));
         reserved.add(candidate);
         return candidate;
       }
@@ -2129,8 +2214,26 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       return true;
     }
 
-    private static int nextFreePort(String bindHost, IntPredicate acceptable) throws IOException {
-      InetAddress[] probeAddresses = probeAddresses(bindHost);
+    private static InetAddress[] probeAddresses(String bindHost, String secondaryBindHost) throws IOException {
+      List<InetAddress> addresses = new ArrayList<>();
+      for (InetAddress address : probeAddresses(bindHost)) {
+        if (!addresses.contains(address)) {
+          addresses.add(address);
+        }
+      }
+      if (secondaryBindHost != null && !secondaryBindHost.isEmpty()) {
+        for (InetAddress address : probeAddresses(secondaryBindHost)) {
+          if (!addresses.contains(address)) {
+            addresses.add(address);
+          }
+        }
+      }
+      return addresses.toArray(new InetAddress[0]);
+    }
+
+    private static int nextFreePort(String bindHost, String secondaryBindHost, IntPredicate acceptable)
+        throws IOException {
+      InetAddress[] probeAddresses = probeAddresses(bindHost, secondaryBindHost);
       for (int attempt = 0; attempt < DYNAMIC_PORT_PROBES; attempt++) {
         int candidate = ThreadLocalRandom.current().nextInt(DYNAMIC_PORT_MIN, DYNAMIC_PORT_MAX);
         if (acceptable.test(candidate) && isPortBindable(candidate, probeAddresses)) {

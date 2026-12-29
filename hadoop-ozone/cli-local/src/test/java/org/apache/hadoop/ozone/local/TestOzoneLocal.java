@@ -336,6 +336,8 @@ class TestOzoneLocal {
         LocalOzoneClusterConfig.DEFAULT_HOST);
     assertEquals("${env:" + OzoneLocal.ENV_BIND_HOST + "}",
         OzoneLocal.RunCommand.class.getDeclaredField("bindHost").getAnnotation(Option.class).defaultValue());
+    assertEquals("${env:" + OzoneLocal.ENV_S3_BIND_HOST + "}",
+        OzoneLocal.RunCommand.class.getDeclaredField("s3BindHost").getAnnotation(Option.class).defaultValue());
     assertEnvDefault("scmPort", OzoneLocal.ENV_SCM_PORT,
         LocalOzoneClusterConfig.DEFAULT_PORT_VALUE);
     assertEnvDefault("omPort", OzoneLocal.ENV_OM_PORT,
@@ -360,6 +362,17 @@ class TestOzoneLocal {
         LocalOzoneClusterConfig.DEFAULT_STARTUP_TIMEOUT_VALUE);
     assertEquals("${env:" + OzoneLocal.ENV_ENDPOINT_FILE + "}",
         OzoneLocal.RunCommand.class.getDeclaredField("endpointFile").getAnnotation(Option.class).defaultValue());
+  }
+
+  @Test
+  void resolveConfigSupportsSeparateS3BindHostAndFallsBackToBindHost() {
+    LocalOzoneClusterConfig defaultConfig = resolve("--bind-host", "127.0.0.1");
+    assertEquals("127.0.0.1", defaultConfig.getBindHost());
+    assertEquals("127.0.0.1", defaultConfig.getS3BindHost());
+
+    LocalOzoneClusterConfig splitConfig = resolve("--bind-host", "127.0.0.1", "--s3-bind-host", "0.0.0.0");
+    assertEquals("127.0.0.1", splitConfig.getBindHost());
+    assertEquals("0.0.0.0", splitConfig.getS3BindHost());
   }
 
   @Test

@@ -24,6 +24,7 @@ import static org.apache.hadoop.hdds.conf.ConfigTag.SCM;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -55,6 +56,8 @@ public class ReplicationServer {
   private static final Logger LOG =
       LoggerFactory.getLogger(ReplicationServer.class);
 
+  private static final String WILDCARD_BIND_HOST = "0.0.0.0";
+
   private Server server;
 
   private SecurityConfig secConf;
@@ -62,6 +65,7 @@ public class ReplicationServer {
   private CertificateClient caClient;
 
   private int port;
+  private final String bindHost;
   private final ContainerImporter importer;
 
   private ThreadPoolExecutor executor;
@@ -69,10 +73,17 @@ public class ReplicationServer {
   public ReplicationServer(ReplicationConfig replicationConfig,
       SecurityConfig secConf, CertificateClient caClient,
       ContainerImporter importer, String threadNamePrefix) {
+    this(replicationConfig, secConf, caClient, importer, threadNamePrefix, null);
+  }
+
+  public ReplicationServer(ReplicationConfig replicationConfig,
+      SecurityConfig secConf, CertificateClient caClient,
+      ContainerImporter importer, String threadNamePrefix, String bindHost) {
     this.secConf = secConf;
     this.caClient = caClient;
     this.importer = importer;
     this.port = replicationConfig.getPort();
+    this.bindHost = bindHost;
 
     int replicationServerWorkers =
         replicationConfig.getReplicationMaxStreams();
@@ -99,7 +110,11 @@ public class ReplicationServer {
 
   public void init() {
     GrpcReplicationService grpcReplicationService = new GrpcReplicationService(importer);
-    NettyServerBuilder nettyServerBuilder = NettyServerBuilder.forPort(port)
+    NettyServerBuilder serverBuilder =
+        (bindHost != null && !bindHost.isEmpty() && !WILDCARD_BIND_HOST.equals(bindHost))
+            ? NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
+            : NettyServerBuilder.forPort(port);
+    NettyServerBuilder nettyServerBuilder = serverBuilder
         .maxInboundMessageSize(OzoneConsts.OZONE_SCM_CHUNK_MAX_SIZE)
         .addService(ServerInterceptors.intercept(
             grpcReplicationService.bindServiceWithZeroCopy(),

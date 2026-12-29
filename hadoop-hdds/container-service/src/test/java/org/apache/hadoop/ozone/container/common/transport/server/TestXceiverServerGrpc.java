@@ -29,13 +29,17 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.hdds.HddsConfigKeys;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.scm.XceiverClientGrpc;
 import org.apache.hadoop.hdds.scm.pipeline.MockPipeline;
 import org.apache.hadoop.hdds.scm.pipeline.Pipeline;
+import org.apache.hadoop.hdds.security.SecurityConfig;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.container.ContainerTestHelper;
 import org.apache.hadoop.ozone.container.common.interfaces.ContainerDispatcher;
+import org.apache.hadoop.ozone.container.replication.ContainerImporter;
+import org.apache.hadoop.ozone.container.replication.ReplicationServer;
 import org.apache.ratis.thirdparty.io.grpc.InternalChannelz;
 import org.apache.ratis.thirdparty.io.grpc.InternalChannelz.ServerStats;
 import org.apache.ratis.thirdparty.io.grpc.InternalInstrumented;
@@ -78,6 +82,58 @@ class TestXceiverServerGrpc {
     }
     assertThat(stopMillis).isLessThan(1_500L);
     assertThat(server.isStarted()).isFalse();
+  }
+
+  @Test
+  void serverHonorsDatanodeClientBindHost() throws Exception {
+    OzoneConfiguration conf = new OzoneConfiguration();
+    conf.setBoolean(OzoneConfigKeys.HDDS_CONTAINER_IPC_RANDOM_PORT, true);
+    conf.set(HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY, "127.0.0.1");
+    Pipeline pipeline = MockPipeline.createSingleNodePipeline();
+    ContainerDispatcher dispatcher = mock(ContainerDispatcher.class);
+    ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+    XceiverServerGrpc server = new XceiverServerGrpc(pipeline.getFirstNode(), conf, executor, dispatcher, null);
+    server.start();
+    try {
+      assertThat(listenHostAddresses(server.getIPCPort())).containsOnly("127.0.0.1");
+    } finally {
+      server.stop();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void replicationServerHonorsExplicitBindHost() throws Exception {
+    OzoneConfiguration conf = new OzoneConfiguration();
+    ReplicationServer.ReplicationConfig replicationConfig = new ReplicationServer.ReplicationConfig();
+    replicationConfig.setPort(0);
+    ReplicationServer replicationServer = new ReplicationServer(
+        replicationConfig, new SecurityConfig(conf), null, mock(ContainerImporter.class), "test-dn-", "127.0.0.1");
+    replicationServer.start();
+    try {
+      assertThat(listenHostAddresses(replicationServer.getPort())).containsOnly("127.0.0.1");
+    } finally {
+      replicationServer.stop();
+    }
+  }
+
+  private static List<String> listenHostAddresses(int port) {
+    InternalChannelz channelz = InternalChannelz.instance();
+    List<String> hosts = new ArrayList<>();
+    for (InternalInstrumented<ServerStats> grpcServer : channelz.getServers(0, 100).servers) {
+      try {
+        ServerStats serverStats = grpcServer.getStats().get();
+        for (InternalInstrumented<InternalChannelz.SocketStats> listenSocket : serverStats.listenSockets) {
+          InetSocketAddress local = (InetSocketAddress) listenSocket.getStats().get().local;
+          if (local.getPort() == port) {
+            hosts.add(local.getAddress().getHostAddress());
+          }
+        }
+      } catch (InterruptedException | ExecutionException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+    return hosts;
   }
 
   /**

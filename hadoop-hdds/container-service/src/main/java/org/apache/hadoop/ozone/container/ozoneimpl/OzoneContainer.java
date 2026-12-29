@@ -260,7 +260,8 @@ public class OzoneContainer {
         certClient,
         new ContainerImporter(conf, containerSet, controller,
             volumeSet, volumeChoosingPolicy),
-        datanodeDetails.threadNamePrefix());
+        datanodeDetails.threadNamePrefix(),
+        conf.getTrimmed(HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY));
 
     final int threadCountPerDisk = conf.getObject(DatanodeConfiguration.class).getNumReadThreadPerVolume();
     final int numberOfDisks = HddsServerUtil.getDatanodeStorageDirs(conf).size();

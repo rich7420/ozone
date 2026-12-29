@@ -24,6 +24,7 @@ import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -31,6 +32,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.hdds.HddsConfigKeys;
 import org.apache.hadoop.hdds.conf.ConfigurationSource;
 import org.apache.hadoop.hdds.protocol.DatanodeDetails;
 import org.apache.hadoop.hdds.protocol.DatanodeID;
@@ -139,18 +141,25 @@ public final class XceiverServerGrpc implements XceiverServerSpi {
         .build();
 
     Class<? extends ServerChannel> channelType;
+    int eventLoopThreads = Math.max(1, readExecutors.getCorePoolSize() / 10);
     if (Epoll.isAvailable()) {
-      eventLoopGroup = new EpollEventLoopGroup(readExecutors.getCorePoolSize() / 10, factory);
+      eventLoopGroup = new EpollEventLoopGroup(eventLoopThreads, factory);
       channelType = EpollServerSocketChannel.class;
     } else {
-      eventLoopGroup = new NioEventLoopGroup(readExecutors.getCorePoolSize() / 10, factory);
+      eventLoopGroup = new NioEventLoopGroup(eventLoopThreads, factory);
       channelType = NioServerSocketChannel.class;
     }
 
     LOG.info("GrpcServer channel type {}", channelType.getSimpleName());
     xceiverService = new GrpcXceiverService(dispatcher, dnConf.getStreamReadFileIdleTimeout(),
         datanodeDetails.threadNamePrefix());
-    NettyServerBuilder nettyServerBuilder = NettyServerBuilder.forPort(port)
+    String bindHost = conf.getTrimmed(HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_KEY);
+    NettyServerBuilder serverBuilder =
+        (bindHost != null && !bindHost.isEmpty()
+            && !HddsConfigKeys.HDDS_DATANODE_CLIENT_BIND_HOST_DEFAULT.equals(bindHost))
+            ? NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
+            : NettyServerBuilder.forPort(port);
+    NettyServerBuilder nettyServerBuilder = serverBuilder
         .maxInboundMessageSize(OzoneConsts.OZONE_SCM_CHUNK_MAX_SIZE)
         .bossEventLoopGroup(eventLoopGroup)
         .workerEventLoopGroup(eventLoopGroup)

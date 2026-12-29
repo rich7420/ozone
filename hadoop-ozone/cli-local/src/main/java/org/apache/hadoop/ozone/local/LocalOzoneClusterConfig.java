@@ -88,6 +88,7 @@ public final class LocalOzoneClusterConfig {
   private final int datanodes;
   private final String host;
   private final String bindHost;
+  private final String s3BindHost;
   private final int scmPort;
   private final int omPort;
   private final int s3gPort;
@@ -113,7 +114,8 @@ public final class LocalOzoneClusterConfig {
     datanodes = builder.datanodes;
     host = Objects.requireNonNull(builder.host, "host");
     // Defaults to host rather than WILDCARD_HOST: the local runtime binds loopback by default.
-    bindHost = builder.bindHost != null ? builder.bindHost : host;
+    bindHost = (builder.bindHost != null && !builder.bindHost.isEmpty()) ? builder.bindHost : host;
+    s3BindHost = (builder.s3BindHost != null && !builder.s3BindHost.isEmpty()) ? builder.s3BindHost : bindHost;
     scmPort = builder.scmPort;
     omPort = builder.omPort;
     s3gPort = builder.s3gPort;
@@ -189,6 +191,10 @@ public final class LocalOzoneClusterConfig {
 
   public String getBindHost() {
     return bindHost;
+  }
+
+  public String getS3BindHost() {
+    return s3BindHost;
   }
 
   /**
@@ -345,6 +351,7 @@ public final class LocalOzoneClusterConfig {
     private int datanodes = DEFAULT_DATANODES;
     private String host = DEFAULT_HOST;
     private String bindHost;
+    private String s3BindHost;
     private int scmPort = DEFAULT_PORT;
     private int omPort = DEFAULT_PORT;
     private int s3gPort = DEFAULT_PORT;
@@ -383,6 +390,11 @@ public final class LocalOzoneClusterConfig {
 
     public Builder setBindHost(String value) {
       bindHost = value;
+      return this;
+    }
+
+    public Builder setS3BindHost(String value) {
+      s3BindHost = value;
       return this;
     }
 

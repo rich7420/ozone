@@ -78,6 +78,7 @@ public class OzoneLocal extends GenericCli {
   static final String ENV_DATANODES = "OZONE_LOCAL_DATANODES";
   static final String ENV_HOST = "OZONE_LOCAL_HOST";
   static final String ENV_BIND_HOST = "OZONE_LOCAL_BIND_HOST";
+  static final String ENV_S3_BIND_HOST = "OZONE_LOCAL_S3_BIND_HOST";
   static final String ENV_SCM_PORT = "OZONE_LOCAL_SCM_PORT";
   static final String ENV_OM_PORT = "OZONE_LOCAL_OM_PORT";
   static final String ENV_S3G_ENABLED = "OZONE_LOCAL_S3G_ENABLED";
@@ -104,6 +105,7 @@ public class OzoneLocal extends GenericCli {
   private static final String DEFAULT_HOST_VALUE = "${env:" + ENV_HOST
       + ":-" + LocalOzoneClusterConfig.DEFAULT_HOST + "}";
   private static final String DEFAULT_BIND_HOST_VALUE = "${env:" + ENV_BIND_HOST + "}";
+  private static final String DEFAULT_S3_BIND_HOST_VALUE = "${env:" + ENV_S3_BIND_HOST + "}";
   private static final String DEFAULT_SCM_PORT_VALUE = "${env:"
       + ENV_SCM_PORT + ":-" + LocalOzoneClusterConfig.DEFAULT_PORT_VALUE
       + "}";
@@ -223,6 +225,11 @@ public class OzoneLocal extends GenericCli {
         defaultValue = DEFAULT_BIND_HOST_VALUE,
         description = "Bind host for HTTP and RPC listeners (default: --host)")
     private String bindHost;
+
+    @Option(names = "--s3-bind-host",
+        defaultValue = DEFAULT_S3_BIND_HOST_VALUE,
+        description = "Bind host for S3 Gateway listeners only (default: --bind-host)")
+    private String s3BindHost;
 
     @Option(names = "--scm-port",
         defaultValue = DEFAULT_SCM_PORT_VALUE,
@@ -430,6 +437,7 @@ public class OzoneLocal extends GenericCli {
           .setDatanodes(datanodes)
           .setHost(host)
           .setBindHost(bindHost)
+          .setS3BindHost(s3BindHost)
           .setScmPort(scmPort)
           .setOmPort(omPort)
           .setS3gPort(s3gPort)
