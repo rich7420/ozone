@@ -29,12 +29,17 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_CONTAINER_RATIS_ENAB
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.HDDS_DATANODE_DIR_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_NAMES;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.HDDS_CONTAINER_IPC_PORT;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_HTTP_POLICY_KEY;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_DIRS;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION_TYPE;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE;
+import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE;
+import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT;
+import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_GRPC_PORT_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_HTTP_BIND_HOST_KEY;
@@ -202,6 +207,49 @@ class TestLocalOzoneCluster {
     try (LocalOzoneCluster cluster = new LocalOzoneCluster(withoutS3g, seed)) {
       cluster.prepareConfiguration();
     }
+  }
+
+  @Test
+  void prepareConfigurationAppliesSmallFilesystemDefaultsAndPreservesUserOverrides() throws Exception {
+    OzoneConfiguration seed = new OzoneConfiguration();
+    // Test classpath's container-service ozone-site.xml sets min.free.space=0MB; unset it to exercise default path.
+    seed.unset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE);
+
+    OzoneConfiguration conf = prepared(seed);
+
+    assertEquals(LocalOzoneCluster.LOCAL_CONTAINER_SIZE_DEFAULT, conf.get(OZONE_SCM_CONTAINER_SIZE));
+    assertEquals(LocalOzoneCluster.LOCAL_BLOCK_SIZE_DEFAULT, conf.get(OZONE_SCM_BLOCK_SIZE));
+    assertEquals(LocalOzoneCluster.LOCAL_MIN_FREE_SPACE_DEFAULT, conf.get(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE));
+    assertEquals("0", conf.get(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT));
+    assertEquals("0", conf.get(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT));
+
+    OzoneConfiguration userSeed = new OzoneConfiguration();
+    userSeed.set(OZONE_SCM_CONTAINER_SIZE, "2GB", "test-ozone-site.xml");
+    userSeed.set(OZONE_SCM_BLOCK_SIZE, "128MB", "test-ozone-site.xml");
+    userSeed.set(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE, "256MB", "test-ozone-site.xml");
+
+    OzoneConfiguration userConf = prepared(userSeed);
+
+    assertEquals("2GB", userConf.get(OZONE_SCM_CONTAINER_SIZE));
+    assertEquals("128MB", userConf.get(OZONE_SCM_BLOCK_SIZE));
+    assertEquals("256MB", userConf.get(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE));
+  }
+
+  @Test
+  void validateAvailableDiskSpaceRejectsInsufficientCapacityAndAcceptsSmallDisk() throws Exception {
+    OzoneConfiguration seed = new OzoneConfiguration();
+    seed.unset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE);
+    OzoneConfiguration conf = prepared(seed);
+    long oneGiB = 1024L * 1024L * 1024L;
+
+    // 4 GiB disk with 3.7 GiB usable succeeds under local defaults (needs > 1.5 GiB).
+    LocalOzoneCluster.validateAvailableDiskSpace(tempDir, conf, 4 * oneGiB, (long) (3.7 * oneGiB));
+
+    // 1.5 GiB usable fails fast with an actionable message.
+    IOException error = assertThrows(IOException.class,
+        () -> LocalOzoneCluster.validateAvailableDiskSpace(tempDir, conf, 4 * oneGiB, (long) (1.5 * oneGiB)));
+    assertMessageContains(error, "Insufficient free disk space");
+    assertMessageContains(error, OZONE_SCM_CONTAINER_SIZE);
   }
 
   @Test

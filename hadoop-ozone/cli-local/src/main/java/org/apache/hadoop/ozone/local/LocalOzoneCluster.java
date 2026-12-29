@@ -37,6 +37,8 @@ import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_BLOCK_CLIENT_AD
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_BLOCK_CLIENT_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CLIENT_BIND_HOST_KEY;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE;
+import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_CONTAINER_SIZE_DEFAULT;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_ADDRESS_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DATANODE_BIND_HOST_KEY;
 import static org.apache.hadoop.hdds.scm.ScmConfigKeys.OZONE_SCM_DB_DIRS;
@@ -65,8 +67,12 @@ import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_HTTP_POLICY_KEY;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_METADATA_DIRS;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION;
 import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_REPLICATION_TYPE;
+import static org.apache.hadoop.ozone.OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE;
 import static org.apache.hadoop.ozone.OzoneConsts.OZONE_RATIS_SNAPSHOT_DIR;
 import static org.apache.hadoop.ozone.common.Storage.StorageState.INITIALIZED;
+import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE;
+import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT;
+import static org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration.HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_DB_DIRS;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_GRPC_PORT_KEY;
@@ -109,6 +115,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -138,6 +145,7 @@ import org.apache.hadoop.hdds.HddsUtils;
 import org.apache.hadoop.hdds.client.ReplicationFactor;
 import org.apache.hadoop.hdds.client.ReplicationType;
 import org.apache.hadoop.hdds.conf.OzoneConfiguration;
+import org.apache.hadoop.hdds.conf.StorageUnit;
 import org.apache.hadoop.hdds.conf.TimeDurationUtil;
 import org.apache.hadoop.hdds.protocol.proto.StorageContainerLocationProtocolProtos.SafeModeRuleStatusProto;
 import org.apache.hadoop.hdds.scm.proxy.SCMClientConfig;
@@ -149,6 +157,7 @@ import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.ozone.HddsDatanodeService;
 import org.apache.hadoop.ozone.OzoneSecurityUtil;
 import org.apache.hadoop.ozone.common.Storage;
+import org.apache.hadoop.ozone.container.common.statemachine.DatanodeConfiguration;
 import org.apache.hadoop.ozone.container.replication.ReplicationServer;
 import org.apache.hadoop.ozone.om.OMStorage;
 import org.apache.hadoop.ozone.om.OzoneManager;
@@ -207,6 +216,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private static final String DATANODE_RATIS_DATASTREAM_PORT_KEY_SUFFIX = "ratis.datastream";
   private static final String DATANODE_REPLICATION_PORT_KEY_SUFFIX = "replication";
   private static final int LOCAL_RATIS_RPC_TIMEOUT_SECONDS = 1;
+  // Block size stays <= 10% of container size so SCM reuse (used + block <= size) reaches the 90% DN close threshold.
+  static final String LOCAL_CONTAINER_SIZE_DEFAULT = "1GB";
+  static final String LOCAL_BLOCK_SIZE_DEFAULT = "64MB";
+  static final String LOCAL_MIN_FREE_SPACE_DEFAULT = "512MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
   private static final long READINESS_POLL_INTERVAL_MILLIS = 500;
   private static final long READINESS_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
@@ -288,6 +301,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     try {
       enableSameJvmMetricsMode();
       PreparedConfiguration prepared = prepareConfiguration();
+      validateAvailableDiskSpace(config.getDataDir(), prepared.getConfiguration());
       initializeStorage(prepared.getConfiguration());
       startScm(prepared.getConfiguration());
       startOm(prepared.getConfiguration());
@@ -503,6 +517,12 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     setLocalOverrideDuration(conf, HDDS_SCM_WAIT_TIME_AFTER_SAFE_MODE_EXIT, "3s");
     conf.setIfUnset(OZONE_SCM_HA_RATIS_SERVER_RPC_FIRST_ELECTION_TIMEOUT,
         "1s");
+    // Shipped 5 GB container + max(20 GB, 2% capacity) free-space defaults reject writes on typical local disks.
+    conf.setIfUnset(OZONE_SCM_CONTAINER_SIZE, LOCAL_CONTAINER_SIZE_DEFAULT);
+    conf.setIfUnset(OZONE_SCM_BLOCK_SIZE, LOCAL_BLOCK_SIZE_DEFAULT);
+    conf.setIfUnset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE, LOCAL_MIN_FREE_SPACE_DEFAULT);
+    conf.setIfUnset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_PERCENT, "0");
+    conf.setIfUnset(HDDS_DATANODE_VOLUME_MIN_FREE_SPACE_HARD_LIMIT_PERCENT, "0");
 
     SCMClientConfig scmClientConfig = conf.getObject(SCMClientConfig.class);
     scmClientConfig.setMaxRetryTimeout(SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS);
@@ -1097,6 +1117,39 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (config.getFormatMode() == LocalOzoneClusterConfig.FormatMode.NEVER) {
       requireExistingLayout();
     }
+  }
+
+  private static void validateAvailableDiskSpace(Path dataDir, OzoneConfiguration conf) throws IOException {
+    FileStore store;
+    try {
+      store = Files.getFileStore(dataDir);
+    } catch (IOException ex) {
+      LOG.debug("Skipping free-space check for {}: {}", dataDir, ex.getMessage());
+      return;
+    }
+    validateAvailableDiskSpace(dataDir, conf, store.getTotalSpace(), store.getUsableSpace());
+  }
+
+  static void validateAvailableDiskSpace(Path dataDir, OzoneConfiguration conf,
+      long totalSpaceBytes, long usableSpaceBytes) throws IOException {
+    if (totalSpaceBytes <= 0) {
+      return;
+    }
+    long containerBytes = (long) conf.getStorageSize(
+        OZONE_SCM_CONTAINER_SIZE, OZONE_SCM_CONTAINER_SIZE_DEFAULT, StorageUnit.BYTES);
+    long minFreeBytes = conf.getObject(DatanodeConfiguration.class).getMinFreeSpace(totalSpaceBytes);
+    long requiredBytes = containerBytes + minFreeBytes;
+    if (usableSpaceBytes <= requiredBytes) {
+      throw new IOException("Insufficient free disk space in " + dataDir
+          + ": available " + formatMiB(usableSpaceBytes)
+          + ", need more than " + formatMiB(requiredBytes)
+          + " (" + OZONE_SCM_CONTAINER_SIZE + " + datanode min free space). "
+          + "Free disk space or lower those settings.");
+    }
+  }
+
+  private static String formatMiB(long bytes) {
+    return (bytes / (1024L * 1024L)) + " MiB";
   }
 
   private void prepareStorageLayout() throws IOException {
