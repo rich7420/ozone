@@ -323,6 +323,9 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       OZONE_SCM_HA_PREFIX + ".raft.server.log.async-flush.enabled";
   static final String CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY = "ozone.client.hbase.enhancements.allowed";
   static final String CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY = "ozone.client.stream.putblock.piggybacking";
+  static final String CLIENT_STREAM_READBLOCK_ENABLE_KEY = "ozone.client.stream.readblock.enable";
+  static final String CLIENT_STREAM_BUFFER_INCREMENT_KEY = "ozone.client.stream.buffer.increment";
+  static final String LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT = "256KB";
   static final String LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT = "64MB";
   static final String LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT = "8MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
@@ -975,6 +978,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     if (conf.getBoolean(CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false)) {
       conf.setIfUnset(CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, "true");
     }
+    // Streaming ReadBlock eliminates per-chunk read round-trips on local single-datanode reads.
+    conf.setIfUnset(CLIENT_STREAM_READBLOCK_ENABLE_KEY, "true");
+    // 256KB incremental chunk buffers avoid 4MB direct/humongous allocations under compact heaps without hurting puts.
+    conf.setIfUnset(CLIENT_STREAM_BUFFER_INCREMENT_KEY, LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT);
     if (config.getDurabilityMode() == LocalOzoneClusterConfig.DurabilityMode.STANDARD) {
       // Standard mode guarantees OM/SCM Raft log fsyncs and rejects conflicting unsafe-flush overrides.
       setLocalOverride(conf, OM_RATIS_LOG_UNSAFE_FLUSH_KEY, false);

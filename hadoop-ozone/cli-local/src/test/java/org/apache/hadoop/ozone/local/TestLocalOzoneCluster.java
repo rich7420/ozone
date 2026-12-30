@@ -589,6 +589,9 @@ class TestLocalOzoneCluster {
         conf.get(OZONE_METADATA_STORE_ROCKSDB_CF_WRITE_BUFFER_SIZE));
     assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
     assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
+    assertTrue(conf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_READBLOCK_ENABLE_KEY, false));
+    assertEquals(LocalOzoneCluster.LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT,
+        conf.get(LocalOzoneCluster.CLIENT_STREAM_BUFFER_INCREMENT_KEY));
     assertTrue(conf.getBoolean(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, false));
     assertFalse(conf.getBoolean(LocalOzoneCluster.OM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
     assertFalse(conf.getBoolean(LocalOzoneCluster.SCM_RATIS_LOG_UNSAFE_FLUSH_KEY, true));
@@ -602,6 +605,8 @@ class TestLocalOzoneCluster {
     userSeed.set(HDDS_DATANODE_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
     userSeed.set(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, "true", "test-ozone-site.xml");
     userSeed.set(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, "false", "test-ozone-site.xml");
+    userSeed.set(LocalOzoneCluster.CLIENT_STREAM_READBLOCK_ENABLE_KEY, "false", "test-ozone-site.xml");
+    userSeed.set(LocalOzoneCluster.CLIENT_STREAM_BUFFER_INCREMENT_KEY, "0B", "test-ozone-site.xml");
 
     OzoneConfiguration userConf = prepared(userSeed);
 
@@ -612,6 +617,8 @@ class TestLocalOzoneCluster {
     assertTrue(userConf.getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
     assertTrue(userConf.getBoolean(OZONE_S3G_WEBADMIN_HTTP_ENABLED_KEY, false));
     assertFalse(userConf.getBoolean(OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY, true));
+    assertFalse(userConf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_READBLOCK_ENABLE_KEY, true));
+    assertEquals("0B", userConf.get(LocalOzoneCluster.CLIENT_STREAM_BUFFER_INCREMENT_KEY));
   }
 
   @Test

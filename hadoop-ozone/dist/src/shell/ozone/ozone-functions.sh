@@ -1527,6 +1527,27 @@ function ozone_finalize_heap
     fi
     ozone_add_param OZONE_OPTS Xms "-Xms${OZONE_HEAPSIZE_MIN}"
   fi
+
+  ozone_add_default_local_heap_opts
+}
+
+## @description  Adds compact default heap parameters for `ozone local` when
+## @description  no explicit heap sizing flags are already configured.
+## @audience     private
+## @stability    evolving
+## @replaceable  yes
+function ozone_add_default_local_heap_opts
+{
+  if [[ "${OZONE_SUBCMD}" != "local" ]]; then
+    return 0
+  fi
+
+  local all_heap_opts=" ${OZONE_OPTS:-} ${JAVA_TOOL_OPTIONS:-} ${_JAVA_OPTIONS:-} ${JDK_JAVA_OPTIONS:-} "
+  local heap_regex='(^|[[:space:]])(-Xmx|-Xms|-XX:MaxHeapSize=|-XX:InitialHeapSize=|-XX:MinHeapSize=|-XX:MaxRAMPercentage=|-XX:InitialRAMPercentage=|-XX:MinRAMPercentage=|-XX:MaxRAMFraction=|-XX:InitialRAMFraction=|-XX:MaxRAM=)'
+  if [[ ! "${all_heap_opts}" =~ ${heap_regex} ]]; then
+    ozone_add_param OZONE_OPTS Xms "-Xms64m"
+    ozone_add_param OZONE_OPTS Xmx "-Xmx512m"
+  fi
 }
 
 ## @description  Converts the contents of the variable name
