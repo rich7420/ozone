@@ -317,8 +317,16 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   static final String CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY = "ozone.client.hbase.enhancements.allowed";
   static final String CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY = "ozone.client.stream.putblock.piggybacking";
   static final String CLIENT_STREAM_READBLOCK_ENABLE_KEY = "ozone.client.stream.readblock.enable";
+  static final String CLIENT_STREAM_BUFFER_SIZE_KEY = "ozone.client.stream.buffer.size";
+  static final String CLIENT_STREAM_BUFFER_FLUSH_SIZE_KEY = "ozone.client.stream.buffer.flush.size";
+  static final String CLIENT_STREAM_BUFFER_MAX_SIZE_KEY = "ozone.client.stream.buffer.max.size";
   static final String CLIENT_STREAM_BUFFER_INCREMENT_KEY = "ozone.client.stream.buffer.increment";
   static final String LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT = "256KB";
+  private static final String CLIENT_STREAM_BUFFER_SIZE_DEFAULT = "4MB";
+  private static final String CLIENT_STREAM_BUFFER_FLUSH_SIZE_DEFAULT = "16MB";
+  private static final String CLIENT_STREAM_BUFFER_MAX_SIZE_DEFAULT = "32MB";
+  private static final String CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT = "0B";
+  private static final long LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT_BYTES = 256L * 1024L;
   static final String LOCAL_DATANODE_ROCKSDB_CACHE_SIZE_DEFAULT = "64MB";
   static final String LOCAL_ROCKSDB_WRITE_BUFFER_SIZE_DEFAULT = "8MB";
   private static final long SCM_CLIENT_MAX_RETRY_TIMEOUT_MILLIS = 30_000;
@@ -985,8 +993,13 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     }
     // Streaming ReadBlock eliminates per-chunk read round-trips on local single-datanode reads.
     conf.setIfUnset(CLIENT_STREAM_READBLOCK_ENABLE_KEY, "true");
-    // 256KB incremental chunk buffers avoid 4MB direct/humongous allocations under compact heaps without hurting puts.
-    conf.setIfUnset(CLIENT_STREAM_BUFFER_INCREMENT_KEY, LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT);
+    // Allocate direct chunk buffers incrementally in 256KB steps only when effective stream.buffer.size > 256KB,
+    // matching OzoneClientConfig#validate() (bufferIncrement < streamBufferSize).
+    long streamBufferSizeBytes =
+        parseStorageSizeBytes(conf, CLIENT_STREAM_BUFFER_SIZE_KEY, CLIENT_STREAM_BUFFER_SIZE_DEFAULT);
+    if (streamBufferSizeBytes > LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT_BYTES) {
+      conf.setIfUnset(CLIENT_STREAM_BUFFER_INCREMENT_KEY, LOCAL_CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT);
+    }
     if (config.getDurabilityMode() == LocalOzoneClusterConfig.DurabilityMode.STANDARD) {
       // Standard mode guarantees OM/SCM Raft log fsyncs and rejects conflicting unsafe-flush overrides.
       setLocalOverride(conf, OM_RATIS_LOG_UNSAFE_FLUSH_KEY, false);
@@ -2116,6 +2129,39 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
       throw new IOException(OZONE_SCM_BLOCK_SIZE + " (" + formatMiB(blockBytes) + ") exceeds "
           + OZONE_SCM_CONTAINER_SIZE + " (" + formatMiB(containerBytes)
           + "). Increase " + OZONE_SCM_CONTAINER_SIZE + " or lower " + OZONE_SCM_BLOCK_SIZE + ".");
+    }
+    validateClientStreamBufferConfig(conf);
+  }
+
+  private static void validateClientStreamBufferConfig(OzoneConfiguration conf) throws IOException {
+    long bufferSize = parseStorageSizeBytes(conf, CLIENT_STREAM_BUFFER_SIZE_KEY, CLIENT_STREAM_BUFFER_SIZE_DEFAULT);
+    long flushSize =
+        parseStorageSizeBytes(conf, CLIENT_STREAM_BUFFER_FLUSH_SIZE_KEY, CLIENT_STREAM_BUFFER_FLUSH_SIZE_DEFAULT);
+    long maxSize =
+        parseStorageSizeBytes(conf, CLIENT_STREAM_BUFFER_MAX_SIZE_KEY, CLIENT_STREAM_BUFFER_MAX_SIZE_DEFAULT);
+    long increment =
+        parseStorageSizeBytes(conf, CLIENT_STREAM_BUFFER_INCREMENT_KEY, CLIENT_STREAM_BUFFER_INCREMENT_DEFAULT);
+    if (bufferSize <= 0) {
+      throw new IOException(CLIENT_STREAM_BUFFER_SIZE_KEY + " must be positive.");
+    }
+    if (flushSize <= 0) {
+      throw new IOException(CLIENT_STREAM_BUFFER_FLUSH_SIZE_KEY + " must be positive.");
+    }
+    if (maxSize <= 0) {
+      throw new IOException(CLIENT_STREAM_BUFFER_MAX_SIZE_KEY + " must be positive.");
+    }
+    if (increment < 0 || increment >= bufferSize) {
+      throw new IOException(CLIENT_STREAM_BUFFER_INCREMENT_KEY + " (" + increment
+          + " bytes) must be non-negative and smaller than "
+          + CLIENT_STREAM_BUFFER_SIZE_KEY + " (" + bufferSize + " bytes).");
+    }
+    if (flushSize % bufferSize != 0) {
+      throw new IOException(CLIENT_STREAM_BUFFER_FLUSH_SIZE_KEY + " (" + flushSize
+          + " bytes) must be a multiple of " + CLIENT_STREAM_BUFFER_SIZE_KEY + " (" + bufferSize + " bytes).");
+    }
+    if (maxSize % flushSize != 0) {
+      throw new IOException(CLIENT_STREAM_BUFFER_MAX_SIZE_KEY + " (" + maxSize
+          + " bytes) must be a multiple of " + CLIENT_STREAM_BUFFER_FLUSH_SIZE_KEY + " (" + flushSize + " bytes).");
     }
   }
 

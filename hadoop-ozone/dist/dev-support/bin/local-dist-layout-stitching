@@ -25,7 +25,7 @@ scripts required for `ozone local` and `ozone fs`.
 
 Options:
   --source <dir>              Built Ozone distribution directory (e.g. hadoop-ozone/dist/target/ozone-2.4.0-SNAPSHOT)
-  --output <dir>              Destination directory for the slim local layout (replaced if it exists)
+  --output <dir>              Destination directory for the slim local layout (replaced atomically after staging)
   --exclude-recon             Exclude Recon-only jars from ozone-cli-local.classpath and share/ozone/lib
   --trim-rocksdb-arch <arch>  Strip non-target native libraries from rocksdbjni jar
                               (e.g. linux64, linux-aarch64, linux64-musl, linux-aarch64-musl, osx-arm64, osx-x86_64)
@@ -79,7 +79,46 @@ if [[ ! -d "${SOURCE_DIR}" ]]; then
   exit 1
 fi
 
-SOURCE_DIR="$(cd "${SOURCE_DIR}" && pwd)"
+SOURCE_DIR="$(cd -P "${SOURCE_DIR}" && pwd -P)"
+
+# Resolve physical absolute output path without deleting or mutating existing targets prematurely.
+OUT_CLEAN="${OUTPUT_DIR%/}"
+if [[ -z "${OUT_CLEAN}" ]]; then
+  echo "ERROR: Refusing to use filesystem root '/' as --output." >&2
+  exit 1
+fi
+OUT_BASE="$(basename -- "${OUT_CLEAN}")"
+if [[ "${OUT_BASE}" == "." || "${OUT_BASE}" == ".." || "${OUT_BASE}" == "/" ]]; then
+  echo "ERROR: Refusing ambiguous --output path: ${OUTPUT_DIR}" >&2
+  exit 1
+fi
+OUT_PARENT_RAW="$(dirname -- "${OUT_CLEAN}")"
+mkdir -p "${OUT_PARENT_RAW}"
+OUT_PARENT_ABS="$(cd -P "${OUT_PARENT_RAW}" && pwd -P)"
+if [[ "${OUT_PARENT_ABS}" == "/" ]]; then
+  OUTPUT_ABS="/${OUT_BASE}"
+else
+  OUTPUT_ABS="${OUT_PARENT_ABS}/${OUT_BASE}"
+fi
+if [[ -e "${OUTPUT_ABS}" ]]; then
+  if [[ -L "${OUTPUT_ABS}" || ! -d "${OUTPUT_ABS}" ]]; then
+    echo "ERROR: Output path exists and is not a regular directory: ${OUTPUT_ABS}" >&2
+    exit 1
+  fi
+  OUTPUT_ABS="$(cd -P "${OUTPUT_ABS}" && pwd -P)"
+fi
+
+if [[ "${OUTPUT_ABS}" == "/" ]]; then
+  echo "ERROR: Refusing to use filesystem root '/' as --output." >&2
+  exit 1
+fi
+if [[ "${OUTPUT_ABS}" == "${SOURCE_DIR}" \
+   || "${SOURCE_DIR}" == "${OUTPUT_ABS}/"* \
+   || "${OUTPUT_ABS}" == "${SOURCE_DIR}/"* ]]; then
+  echo "ERROR: --output (${OUTPUT_ABS}) must not overlap --source (${SOURCE_DIR})." >&2
+  exit 1
+fi
+
 CP_DIR="${SOURCE_DIR}/share/ozone/classpath"
 LIB_DIR="${SOURCE_DIR}/share/ozone/lib"
 
@@ -90,7 +129,8 @@ for required_cp in ozone-cli-local.classpath ozone-cli-other.classpath; do
   fi
 done
 
-TMP_WORK="$(mktemp -d)"
+TMP_WORK="$(mktemp -d "${OUT_PARENT_ABS}/.ozone-local-stitch.XXXXXX")"
+STAGE_DIR="${TMP_WORK}/stage"
 cleanup() {
   rm -rf "${TMP_WORK}"
 }
@@ -160,44 +200,43 @@ filter_classpath_file() {
   printf 'classpath=%s\n' "${entries}" > "${dst_cp}"
 }
 
-rm -rf "${OUTPUT_DIR}"
-mkdir -p "${OUTPUT_DIR}/bin" \
-  "${OUTPUT_DIR}/etc/hadoop" \
-  "${OUTPUT_DIR}/libexec" \
-  "${OUTPUT_DIR}/log" \
-  "${OUTPUT_DIR}/temp" \
-  "${OUTPUT_DIR}/share/ozone/classpath" \
-  "${OUTPUT_DIR}/share/ozone/lib" \
-  "${OUTPUT_DIR}/share/ozone/web"
+mkdir -p "${STAGE_DIR}/bin" \
+  "${STAGE_DIR}/etc/hadoop" \
+  "${STAGE_DIR}/libexec" \
+  "${STAGE_DIR}/log" \
+  "${STAGE_DIR}/temp" \
+  "${STAGE_DIR}/share/ozone/classpath" \
+  "${STAGE_DIR}/share/ozone/lib" \
+  "${STAGE_DIR}/share/ozone/web"
 
 for meta_file in LICENSE.txt NOTICE.txt; do
   if [[ -f "${SOURCE_DIR}/${meta_file}" ]]; then
-    cp -p "${SOURCE_DIR}/${meta_file}" "${OUTPUT_DIR}/"
+    cp -p "${SOURCE_DIR}/${meta_file}" "${STAGE_DIR}/"
   fi
 done
 if [[ -d "${SOURCE_DIR}/licenses" ]]; then
-  cp -pr "${SOURCE_DIR}/licenses" "${OUTPUT_DIR}/"
+  cp -pr "${SOURCE_DIR}/licenses" "${STAGE_DIR}/"
 fi
 
-cp -p "${SOURCE_DIR}/bin/ozone" "${OUTPUT_DIR}/bin/"
-cp -p "${SOURCE_DIR}/libexec/ozone-config.sh" "${OUTPUT_DIR}/libexec/"
-cp -p "${SOURCE_DIR}/libexec/ozone-functions.sh" "${OUTPUT_DIR}/libexec/"
+cp -p "${SOURCE_DIR}/bin/ozone" "${STAGE_DIR}/bin/"
+cp -p "${SOURCE_DIR}/libexec/ozone-config.sh" "${STAGE_DIR}/libexec/"
+cp -p "${SOURCE_DIR}/libexec/ozone-functions.sh" "${STAGE_DIR}/libexec/"
 if [[ -d "${SOURCE_DIR}/libexec/shellprofile.d" ]]; then
-  cp -pr "${SOURCE_DIR}/libexec/shellprofile.d" "${OUTPUT_DIR}/libexec/"
+  cp -pr "${SOURCE_DIR}/libexec/shellprofile.d" "${STAGE_DIR}/libexec/"
 fi
-cp -pr "${SOURCE_DIR}/etc/hadoop/." "${OUTPUT_DIR}/etc/hadoop/"
+cp -pr "${SOURCE_DIR}/etc/hadoop/." "${STAGE_DIR}/etc/hadoop/"
 
 if [[ -d "${SOURCE_DIR}/lib/native" ]]; then
-  mkdir -p "${OUTPUT_DIR}/lib/native"
-  cp -rP "${SOURCE_DIR}/lib/native/." "${OUTPUT_DIR}/lib/native/"
+  mkdir -p "${STAGE_DIR}/lib/native"
+  cp -rP "${SOURCE_DIR}/lib/native/." "${STAGE_DIR}/lib/native/"
 fi
 
-filter_classpath_file "${CP_DIR}/ozone-cli-local.classpath" "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-local.classpath"
-cp -p "${CP_DIR}/ozone-cli-other.classpath" "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-other.classpath"
+filter_classpath_file "${CP_DIR}/ozone-cli-local.classpath" "${STAGE_DIR}/share/ozone/classpath/ozone-cli-local.classpath"
+cp -p "${CP_DIR}/ozone-cli-other.classpath" "${STAGE_DIR}/share/ozone/classpath/ozone-cli-other.classpath"
 
 {
-  extract_jar_names "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-local.classpath"
-  extract_jar_names "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-other.classpath"
+  extract_jar_names "${STAGE_DIR}/share/ozone/classpath/ozone-cli-local.classpath"
+  extract_jar_names "${STAGE_DIR}/share/ozone/classpath/ozone-cli-other.classpath"
 } | sort -u > "${TMP_WORK}/required_jars.txt"
 
 while IFS= read -r jar_name; do
@@ -206,7 +245,7 @@ while IFS= read -r jar_name; do
     echo "ERROR: Referenced jar missing from source lib: ${LIB_DIR}/${jar_name}" >&2
     exit 1
   fi
-  cp -p "${LIB_DIR}/${jar_name}" "${OUTPUT_DIR}/share/ozone/lib/"
+  cp -p "${LIB_DIR}/${jar_name}" "${STAGE_DIR}/share/ozone/lib/"
 done < "${TMP_WORK}/required_jars.txt"
 
 if [[ -n "${TRIM_ROCKSDB_ARCH}" ]]; then
@@ -215,14 +254,14 @@ if [[ -n "${TRIM_ROCKSDB_ARCH}" ]]; then
     exit 1
   fi
   rocksdb_jar=""
-  for candidate in "${OUTPUT_DIR}"/share/ozone/lib/rocksdbjni-*.jar; do
+  for candidate in "${STAGE_DIR}"/share/ozone/lib/rocksdbjni-*.jar; do
     if [[ -f "${candidate}" ]]; then
       rocksdb_jar="${candidate}"
       break
     fi
   done
   if [[ -z "${rocksdb_jar}" ]]; then
-    echo "ERROR: No rocksdbjni-*.jar found under ${OUTPUT_DIR}/share/ozone/lib" >&2
+    echo "ERROR: No rocksdbjni-*.jar found under ${STAGE_DIR}/share/ozone/lib" >&2
     exit 1
   fi
   case "${TRIM_ROCKSDB_ARCH}" in
@@ -260,6 +299,23 @@ if [[ -n "${TRIM_ROCKSDB_ARCH}" ]]; then
   )
 fi
 
-jar_count="$(find "${OUTPUT_DIR}/share/ozone/lib" -maxdepth 1 -name '*.jar' | wc -l | tr -d ' ')"
-lib_size="$(du -sh "${OUTPUT_DIR}/share/ozone/lib" | awk '{print $1}')"
-echo "Staged slim local Ozone layout at ${OUTPUT_DIR} (${jar_count} jars, share/ozone/lib=${lib_size})"
+# Verify every classpath entry exists in the staged directory before publishing.
+for cp_check in ozone-cli-local.classpath ozone-cli-other.classpath; do
+  while IFS= read -r jar_name; do
+    [[ -z "${jar_name}" ]] && continue
+    if [[ ! -f "${STAGE_DIR}/share/ozone/lib/${jar_name}" ]]; then
+      echo "ERROR: Staged layout missing referenced jar '${jar_name}' for ${cp_check}" >&2
+      exit 1
+    fi
+  done < <(extract_jar_names "${STAGE_DIR}/share/ozone/classpath/${cp_check}")
+done
+
+# Publish staged directory after validation succeeds.
+if [[ -e "${OUTPUT_ABS}" ]]; then
+  rm -rf "${OUTPUT_ABS}"
+fi
+mv "${STAGE_DIR}" "${OUTPUT_ABS}"
+
+jar_count="$(find "${OUTPUT_ABS}/share/ozone/lib" -maxdepth 1 -name '*.jar' | wc -l | tr -d ' ')"
+lib_size="$(du -sh "${OUTPUT_ABS}/share/ozone/lib" | awk '{print $1}')"
+echo "Staged slim local Ozone layout at ${OUTPUT_ABS} (${jar_count} jars, share/ozone/lib=${lib_size})"

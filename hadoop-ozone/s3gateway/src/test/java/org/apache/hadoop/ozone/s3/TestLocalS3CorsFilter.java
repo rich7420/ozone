@@ -59,6 +59,11 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 @Execution(ExecutionMode.SAME_THREAD)
 class TestLocalS3CorsFilter {
 
+  private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+      .version(HttpClient.Version.HTTP_1_1)
+      .connectTimeout(Duration.ofSeconds(5))
+      .build();
+
   @TempDir
   private Path tempDir;
 
@@ -88,8 +93,10 @@ class TestLocalS3CorsFilter {
     assertEquals("http://127.0.0.1:5173", policy.resolveAllowOrigin("http://127.0.0.1:5173"));
     assertEquals("https://127.0.0.1", policy.resolveAllowOrigin("https://127.0.0.1"));
     assertEquals("http://[::1]:8080", policy.resolveAllowOrigin("http://[::1]:8080"));
+    assertEquals("http://[0:0:0:0:0:0:0:1]:8080", policy.resolveAllowOrigin("http://[0:0:0:0:0:0:0:1]:8080"));
     assertEquals("https://[::1]", policy.resolveAllowOrigin("https://[::1]"));
 
+    assertNull(policy.resolveAllowOrigin("http://[::::1]:8080"));
     assertNull(policy.resolveAllowOrigin("http://localhost.evil.com"));
     assertNull(policy.resolveAllowOrigin("http://127.0.0.1.evil.com:3000"));
     assertNull(policy.resolveAllowOrigin("http://evil.com:3000"));
@@ -115,6 +122,7 @@ class TestLocalS3CorsFilter {
     assertEquals("http://app.example.test:80", explicit.resolveAllowOrigin("http://app.example.test:80"));
     assertEquals("https://studio.example.test:8443", explicit.resolveAllowOrigin("https://studio.example.test:8443"));
     assertEquals("http://[::1]:5173", explicit.resolveAllowOrigin("http://[::1]:5173"));
+    assertEquals("http://[0:0:0:0:0:0:0:1]:5173", explicit.resolveAllowOrigin("http://[0:0:0:0:0:0:0:1]:5173"));
     assertNull(explicit.resolveAllowOrigin("http://app.example.test:8080"));
     assertNull(explicit.resolveAllowOrigin("http://localhost:3000"));
 
@@ -210,6 +218,29 @@ class TestLocalS3CorsFilter {
       assertNull(unsignedGetDisallowed.header("Access-Control-Allow-Origin"));
       assertNull(unsignedGetDisallowed.header("Access-Control-Expose-Headers"));
       assertTrue(unsignedGetDisallowed.varyContains("Origin"), unsignedGetDisallowed.varyHeader());
+
+      // Ordinary request without Origin under dynamic loopback policy still emits Vary: Origin for HTTP caches.
+      HttpResult noOriginGet = sendRequest(addr, "GET", "/", Collections.emptyMap());
+      assertEquals(403, noOriginGet.status, noOriginGet.body);
+      assertNull(noOriginGet.header("Access-Control-Allow-Origin"));
+      assertTrue(noOriginGet.varyContains("Origin"), noOriginGet.varyHeader());
+    } finally {
+      OzoneConfigurationHolder.resetConfiguration();
+    }
+
+    // Wildcard policy emits '*' consistently even when Origin is absent, without Vary: Origin.
+    conf.set(S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY, PortAllocator.localhostWithFreePort());
+    OzoneConfigurationHolder.resetConfiguration();
+    OzoneConfigurationHolder.setConfiguration(conf);
+    try (S3GatewayHttpServer wildcardServer = new S3GatewayHttpServer(
+        conf, "s3gateway", verifier, healthFilter,
+        new LocalS3CorsFilter(LocalS3CorsPolicy.ofOrigins(Collections.singletonList("*"))))) {
+      wildcardServer.start();
+      HttpResult noOriginWildcard = sendRequest(wildcardServer.getHttpAddress(), "GET", "/", Collections.emptyMap());
+      assertEquals(403, noOriginWildcard.status, noOriginWildcard.body);
+      assertEquals("*", noOriginWildcard.header("Access-Control-Allow-Origin"));
+      assertEquals(LocalS3CorsFilter.EXPOSED_HEADERS, noOriginWildcard.header("Access-Control-Expose-Headers"));
+      assertFalse(noOriginWildcard.varyContains("Origin"), noOriginWildcard.varyHeader());
     } finally {
       OzoneConfigurationHolder.resetConfiguration();
     }
@@ -263,11 +294,6 @@ class TestLocalS3CorsFilter {
     verify(resp, org.mockito.Mockito.atLeastOnce())
         .addHeader(LocalS3CorsFilter.HEADER_VARY, "Origin");
   }
-
-  private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-      .version(HttpClient.Version.HTTP_1_1)
-      .connectTimeout(Duration.ofSeconds(5))
-      .build();
 
   private static HttpResult sendRequest(InetSocketAddress addr, String method, String path,
       Map<String, String> headers) throws IOException, InterruptedException {

@@ -141,7 +141,19 @@ final class LocalS3CorsFilter implements Filter {
     HttpServletResponse httpResponse = (HttpServletResponse) response;
     String origin = httpRequest.getHeader(HEADER_ORIGIN);
     if (origin == null || origin.isEmpty()) {
-      chain.doFilter(request, response);
+      // Preserve HTTP cache correctness per WHATWG Fetch: dynamic origin policies must emit Vary: Origin
+      // even when Origin is absent, while wildcard policies emit '*' consistently without Vary: Origin.
+      String allowOrigin = policy.isWildcard() ? LocalS3CorsPolicy.WILDCARD : null;
+      boolean addVaryOrigin = !policy.isWildcard();
+      CorsHttpServletResponseWrapper wrapped =
+          new CorsHttpServletResponseWrapper(httpResponse, allowOrigin, addVaryOrigin);
+      try {
+        chain.doFilter(httpRequest, wrapped);
+      } finally {
+        if (!wrapped.isCommitted()) {
+          wrapped.ensureCorsHeaders();
+        }
+      }
       return;
     }
 

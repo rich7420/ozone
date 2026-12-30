@@ -117,4 +117,36 @@ class TestOzoneContainer {
       }
     }
   }
+
+  /**
+   * Opt-in integration test for a locally built headless {@code ozone local} image.
+   * Run with {@code -Dozone.testcontainers.local.image=apache/ozone-local:dev} when Docker is available.
+   */
+  @Test
+  void localImageSupportsReadyProbeBucketsS3AndOfs() throws Exception {
+    String localImage = System.getProperty("ozone.testcontainers.local.image");
+    assumeTrue(!OzoneContainer.isBlank(localImage),
+        "Set -Dozone.testcontainers.local.image to test a local Ozone container image");
+    assumeTrue(DockerClientFactory.instance().isDockerAvailable(), "Docker is not available");
+    try (OzoneContainer ozone = OzoneContainer.local(localImage.trim())
+        .withCredentials("ci-user", "ci-secret-123")
+        .withRegion("us-west-2")
+        .withBuckets("obs-bucket", "fso-bucket:fso")) {
+      ozone.start();
+
+      try (S3Client s3 = S3Client.builder()
+          .endpointOverride(URI.create(ozone.getS3Endpoint()))
+          .credentialsProvider(StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(ozone.getAccessKey(), ozone.getSecretKey())))
+          .region(Region.of(ozone.getRegion()))
+          .forcePathStyle(true)
+          .build()) {
+        s3.putObject(b -> b.bucket("obs-bucket").key("hello.txt"), RequestBody.fromString("obs-ok"));
+        s3.putObject(b -> b.bucket("fso-bucket").key("dir/hello.txt"), RequestBody.fromString("fso-ok"));
+        assertEquals("obs-ok", s3.getObjectAsBytes(b -> b.bucket("obs-bucket").key("hello.txt")).asUtf8String());
+        assertEquals("fso-ok", s3.getObjectAsBytes(b -> b.bucket("fso-bucket").key("dir/hello.txt")).asUtf8String());
+      }
+      assertEquals(0, ozone.execInContainer("ozone", "version").getExitCode());
+    }
+  }
 }

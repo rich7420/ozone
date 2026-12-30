@@ -56,8 +56,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 ozone \
     && useradd -u 1000 -g 1000 -m -s /bin/bash ozone \
-    && mkdir -p /data /tmp/ozone/logs \
-    && chown -R ozone:ozone /data /tmp/ozone
+    && mkdir -p /data /tmp/ozone/logs /home/ozone/.ozone \
+    && ln -s /data /home/ozone/.ozone/local \
+    && chown -R ozone:ozone /data /tmp/ozone /home/ozone/.ozone
 
 COPY --from=builder --chown=ozone:ozone /opt/jre /opt/jre
 COPY --from=builder --chown=ozone:ozone /opt/ozone /opt/ozone
@@ -76,4 +77,4 @@ EXPOSE 9878
 HEALTHCHECK --interval=5s --timeout=3s --start-period=20s --retries=6 \
   CMD curl -fsS http://127.0.0.1:9878/-/ready >/dev/null || exit 1
 
-ENTRYPOINT ["/opt/ozone/bin/ozone", "local", "run", "--s3-bind-host", "0.0.0.0", "--s3g-port", "9878", "--data-dir", "/data"]
+ENTRYPOINT ["/opt/ozone/bin/ozone", "local", "run", "--s3-bind-host", "0.0.0.0", "--s3g-port", "9878"]

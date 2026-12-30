@@ -18,7 +18,10 @@
 package org.apache.hadoop.ozone.s3;
 
 import com.google.common.net.HostAndPort;
+import com.google.common.net.InetAddresses;
 import jakarta.annotation.Nullable;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -42,7 +45,6 @@ public final class LocalS3CorsPolicy {
   private static final int HTTP_DEFAULT_PORT = 80;
   private static final int HTTPS_DEFAULT_PORT = 443;
   private static final Pattern HOST_LABEL_PATTERN = Pattern.compile("^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$");
-  private static final Pattern IPV6_HOST_PATTERN = Pattern.compile("^[0-9A-Fa-f:.]+$");
   private static final Pattern PORT_PATTERN = Pattern.compile("^[1-9][0-9]{0,4}$");
 
   private static final LocalS3CorsPolicy LOOPBACK_ONLY =
@@ -186,12 +188,21 @@ public final class LocalS3CorsPolicy {
       return null;
     }
     boolean isIpv6 = host.indexOf(':') >= 0;
+    String lowerHost;
     if (isIpv6) {
-      if (!authority.startsWith("[") || authority.indexOf(']') < 0 || !IPV6_HOST_PATTERN.matcher(host).matches()) {
+      if (!authority.startsWith("[") || authority.indexOf(']') < 0 || !InetAddresses.isInetAddress(host)) {
         return null;
       }
-    } else if (!isValidHostName(host)) {
-      return null;
+      InetAddress parsedAddress = InetAddresses.forString(host);
+      if (!(parsedAddress instanceof Inet6Address)) {
+        return null;
+      }
+      lowerHost = InetAddresses.toAddrString(parsedAddress).toLowerCase(Locale.ROOT);
+    } else {
+      if (!isValidHostName(host)) {
+        return null;
+      }
+      lowerHost = host.toLowerCase(Locale.ROOT);
     }
     int defaultPort = "https".equals(scheme) ? HTTPS_DEFAULT_PORT : HTTP_DEFAULT_PORT;
     int port = defaultPort;
@@ -206,7 +217,6 @@ public final class LocalS3CorsPolicy {
         return null;
       }
     }
-    String lowerHost = host.toLowerCase(Locale.ROOT);
     String formattedHost = isIpv6 ? "[" + lowerHost + "]" : lowerHost;
     String canonical = port == defaultPort
         ? scheme + "://" + formattedHost

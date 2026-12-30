@@ -1543,7 +1543,11 @@ function ozone_add_default_local_heap_opts
   fi
 
   local all_heap_opts=" ${OZONE_OPTS:-} ${JAVA_TOOL_OPTIONS:-} ${_JAVA_OPTIONS:-} ${JDK_JAVA_OPTIONS:-} "
-  local heap_regex='(^|[[:space:]])(-Xmx|-Xms|-XX:MaxHeapSize=|-XX:InitialHeapSize=|-XX:MinHeapSize=|-XX:MaxRAMPercentage=|-XX:InitialRAMPercentage=|-XX:MinRAMPercentage=|-XX:MaxRAMFraction=|-XX:InitialRAMFraction=|-XX:MaxRAM=)'
+  local heap_regex="(^|[[:space:]'\"])(-Xmx|-Xms|-XX:MaxHeapSize=|-XX:InitialHeapSize=|-XX:MinHeapSize=|-XX:MaxRAMPercentage=|-XX:InitialRAMPercentage=|-XX:MinRAMPercentage=|-XX:MaxRAMFraction=|-XX:InitialRAMFraction=|-XX:MaxRAM=)"
+  local argfile_regex="(^|[[:space:]'\"])@[^[:space:]'\"]+"
+  if [[ "${JDK_JAVA_OPTIONS:-}" =~ ${argfile_regex} ]]; then
+    return 0
+  fi
   if [[ ! "${all_heap_opts}" =~ ${heap_regex} ]]; then
     ozone_add_param OZONE_OPTS Xms "-Xms64m"
     ozone_add_param OZONE_OPTS Xmx "-Xmx512m"

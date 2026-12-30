@@ -216,8 +216,20 @@ public class OzoneContainer extends GenericContainer<OzoneContainer> {
   }
 
   private static void requireNonEmpty(String value, String name) {
-    if (value == null || value.trim().isEmpty()) {
+    if (isBlank(value)) {
       throw new IllegalArgumentException(name + " must not be null or empty.");
     }
+  }
+
+  static boolean isBlank(String value) {
+    if (value == null || value.isEmpty()) {
+      return true;
+    }
+    for (int i = 0; i < value.length(); i++) {
+      if (!Character.isWhitespace(value.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
   }
 }

@@ -117,3 +117,21 @@ clear_heap_env() {
   ozone_finalize_heap
   [[ ! "${OZONE_OPTS}" =~ -Xmx512m ]]
 }
+
+@test "Local heap defaults: quoted heap flags and JDK_JAVA_OPTIONS @argfile suppress defaults" {
+  clear_heap_env
+  export OZONE_SUBCMD=local
+  export JAVA_TOOL_OPTIONS='"-Xmx1g"'
+
+  ozone_finalize_heap
+  [[ ! "${OZONE_OPTS}" =~ -Xmx512m ]]
+  [[ ! "${OZONE_OPTS}" =~ -Xms64m ]]
+
+  clear_heap_env
+  export OZONE_SUBCMD=local
+  export JDK_JAVA_OPTIONS="@/tmp/custom-jvm.args"
+
+  ozone_finalize_heap
+  [[ ! "${OZONE_OPTS}" =~ -Xmx512m ]]
+  [[ ! "${OZONE_OPTS}" =~ -Xms64m ]]
+}

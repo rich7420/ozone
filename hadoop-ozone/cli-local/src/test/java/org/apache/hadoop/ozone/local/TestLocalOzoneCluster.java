@@ -702,6 +702,26 @@ class TestLocalOzoneCluster {
     OzoneConfiguration disabledEnhancementsConf = prepared(disabledEnhancementsSeed);
     assertFalse(disabledEnhancementsConf.getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, true));
     assertFalse(disabledEnhancementsConf.getBoolean(LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
+
+    // When user sets stream.buffer.size <= 256KB, local must NOT inject an invalid 256KB buffer.increment.
+    OzoneConfiguration smallStreamSeed = new OzoneConfiguration();
+    smallStreamSeed.set(LocalOzoneCluster.CLIENT_STREAM_BUFFER_SIZE_KEY, "256KB", "test-ozone-site.xml");
+    OzoneConfiguration smallStreamConf = prepared(smallStreamSeed);
+    assertEquals("256KB", smallStreamConf.get(LocalOzoneCluster.CLIENT_STREAM_BUFFER_SIZE_KEY));
+    assertEquals("0B", smallStreamConf.get(LocalOzoneCluster.CLIENT_STREAM_BUFFER_INCREMENT_KEY, "0B"));
+
+    // Explicit invalid buffer.increment >= buffer.size must fail before FormatMode.ALWAYS deletes storage.
+    Path badStreamDir = tempDir.resolve("bad-stream-buffer");
+    Path badStreamMarker = writeMarker(badStreamDir, "keep-stream");
+    OzoneConfiguration badStreamSeed = new OzoneConfiguration();
+    badStreamSeed.set(LocalOzoneCluster.CLIENT_STREAM_BUFFER_SIZE_KEY, "256KB", "test-ozone-site.xml");
+    badStreamSeed.set(LocalOzoneCluster.CLIENT_STREAM_BUFFER_INCREMENT_KEY, "256KB", "test-ozone-site.xml");
+    LocalOzoneClusterConfig badStreamConfig = LocalOzoneClusterConfig.builder(badStreamDir)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+    IOException badStreamErr = assertPrepareFails(badStreamConfig, badStreamSeed);
+    assertMessageContains(badStreamErr, LocalOzoneCluster.CLIENT_STREAM_BUFFER_INCREMENT_KEY);
+    assertTrue(Files.exists(badStreamMarker));
   }
 
   @Test
