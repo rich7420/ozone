@@ -51,7 +51,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 import org.apache.hadoop.hdds.HddsUtils;
 import org.apache.hadoop.hdds.cli.AbstractSubcommand;
 import org.apache.hadoop.hdds.cli.GenericCli;
@@ -60,6 +59,7 @@ import org.apache.hadoop.hdds.conf.OzoneConfiguration;
 import org.apache.hadoop.hdds.conf.TimeDurationUtil;
 import org.apache.hadoop.ozone.OmUtils;
 import org.apache.hadoop.ozone.om.exceptions.OMException;
+import org.apache.hadoop.ozone.s3.LocalS3CorsPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
@@ -103,6 +103,8 @@ public class OzoneLocal extends GenericCli {
   static final String ENV_MINIO_ROOT_PASSWORD = "MINIO_ROOT_PASSWORD";
   static final String ENV_REGION = "OZONE_LOCAL_REGION";
   static final String ENV_S3_AUTH = "OZONE_LOCAL_S3_AUTH";
+  static final String ENV_CORS = "OZONE_LOCAL_CORS";
+  static final String ENV_CORS_ORIGINS = "OZONE_LOCAL_CORS_ORIGINS";
   static final String ENV_RECON_ENABLED = "OZONE_LOCAL_RECON_ENABLED";
   static final String ENV_RECON_PORT = "OZONE_LOCAL_RECON_PORT";
   static final String ENV_EPHEMERAL = "OZONE_LOCAL_EPHEMERAL";
@@ -138,6 +140,8 @@ public class OzoneLocal extends GenericCli {
       + ":-" + LocalOzoneClusterConfig.LOCAL_S3_REGION + "}";
   private static final String DEFAULT_S3_AUTH_VALUE = "${env:" + ENV_S3_AUTH
       + ":-" + LocalOzoneClusterConfig.DEFAULT_S3_AUTH_ENABLED_VALUE + "}";
+  private static final String DEFAULT_CORS_ENABLED_VALUE = "${env:" + ENV_CORS
+      + ":-" + LocalOzoneClusterConfig.DEFAULT_CORS_ENABLED_VALUE + "}";
   private static final int MAX_SECRET_KEY_FILE_BYTES = 4096;
   private static final String DEFAULT_RECON_ENABLED_VALUE = "${env:"
       + ENV_RECON_ENABLED + ":-"
@@ -422,6 +426,18 @@ public class OzoneLocal extends GenericCli {
         description = "Enforce AWS SigV4 credentials on the local S3 Gateway")
     private boolean s3AuthEnabled;
 
+    @Option(names = "--cors",
+        negatable = true,
+        defaultValue = DEFAULT_CORS_ENABLED_VALUE,
+        fallbackValue = "true",
+        description = "Enable built-in local S3 browser CORS (defaults to loopback origins when S3 auth is enabled)")
+    private boolean corsEnabled;
+
+    @Option(names = "--cors-origin",
+        description = "Allowed browser CORS origin such as http://localhost:3000 or '*' "
+            + "(repeatable or comma-separated; defaults to " + ENV_CORS_ORIGINS + ")")
+    private List<String> corsOrigins;
+
     @Option(names = "--recon-port",
         defaultValue = DEFAULT_RECON_PORT_VALUE,
         description = "Recon HTTP port (0 means auto-allocate)")
@@ -579,6 +595,7 @@ public class OzoneLocal extends GenericCli {
       }
       Path resolvedEndpointFile = resolveEndpointFile();
       ResolvedS3Credentials credentials = resolveS3Credentials();
+      ResolvedCorsConfig resolvedCors = resolveCorsConfig();
 
       return LocalOzoneClusterConfig.builder(resolveDataDir())
           .setFormatMode(formatMode)
@@ -600,9 +617,75 @@ public class OzoneLocal extends GenericCli {
           .setDurabilityMode(durabilityMode)
           .setStartupTimeout(startupTimeout)
           .setBuckets(resolvedBuckets)
+          .setCorsMode(resolvedCors.mode)
+          .setCorsOrigins(resolvedCors.origins)
           .setEndpointFile(resolvedEndpointFile)
           .build();
     }
+
+    private ResolvedCorsConfig resolveCorsConfig() {
+      boolean cliCorsFlag = isOptionMatched("--cors") || isOptionMatched("--no-cors");
+      boolean cliOrigins = isOptionMatched("--cors-origin");
+      String envOrigins = envValue(ENV_CORS_ORIGINS);
+      boolean hasEnvOrigins = envOrigins != null && !envOrigins.isEmpty();
+
+      if (cliCorsFlag && !corsEnabled) {
+        if (cliOrigins) {
+          throw new IllegalArgumentException("Options --no-cors and --cors-origin cannot be combined.");
+        }
+        return new ResolvedCorsConfig(LocalOzoneClusterConfig.CorsMode.DISABLED, Collections.emptyList());
+      }
+      if (cliOrigins) {
+        if (!s3gEnabled) {
+          throw new IllegalArgumentException("Option --cors-origin requires S3 Gateway to be enabled.");
+        }
+        return new ResolvedCorsConfig(
+            LocalOzoneClusterConfig.CorsMode.EXPLICIT,
+            parseCorsOrigins(corsOrigins == null ? Collections.emptyList() : corsOrigins, "--cors-origin"));
+      }
+      if (!corsEnabled) {
+        if (hasEnvOrigins) {
+          throw new IllegalArgumentException(
+              "Conflicting CORS configuration: " + ENV_CORS + "=false cannot be combined with "
+                  + ENV_CORS_ORIGINS + ".");
+        }
+        return new ResolvedCorsConfig(LocalOzoneClusterConfig.CorsMode.DISABLED, Collections.emptyList());
+      }
+      if (hasEnvOrigins) {
+        if (!s3gEnabled) {
+          throw new IllegalArgumentException(
+              "Environment variable " + ENV_CORS_ORIGINS + " requires S3 Gateway to be enabled.");
+        }
+        return new ResolvedCorsConfig(
+            LocalOzoneClusterConfig.CorsMode.EXPLICIT,
+            parseCorsOrigins(Collections.singletonList(envOrigins), ENV_CORS_ORIGINS));
+      }
+      return new ResolvedCorsConfig(LocalOzoneClusterConfig.CorsMode.DEFAULT, Collections.emptyList());
+    }
+
+    private static List<String> parseCorsOrigins(List<String> rawEntries, String source) {
+      List<String> validated = new ArrayList<>();
+      for (String entry : rawEntries) {
+        String rawEntry = entry == null ? "" : entry;
+        for (String part : rawEntry.split(",", -1)) {
+          String trimmed = part.trim();
+          if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("CORS origin for " + source + " must not be empty.");
+          }
+          try {
+            validated.add(LocalS3CorsPolicy.validateAndNormalizeOrigin(trimmed));
+          } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid value for " + source + ": " + ex.getMessage(), ex);
+          }
+        }
+      }
+      if (validated.isEmpty()) {
+        throw new IllegalArgumentException("CORS origin for " + source + " must not be empty.");
+      }
+      return validated;
+    }
+
+    private record ResolvedCorsConfig(LocalOzoneClusterConfig.CorsMode mode, List<String> origins) { }
 
     private ResolvedS3Credentials resolveS3Credentials() {
       boolean cliAccess = isOptionMatched("--access-key");

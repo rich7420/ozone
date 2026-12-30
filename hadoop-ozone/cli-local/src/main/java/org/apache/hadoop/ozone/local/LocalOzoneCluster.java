@@ -217,6 +217,7 @@ import org.apache.hadoop.ozone.om.protocolPB.OmTransportFactory;
 import org.apache.hadoop.ozone.recon.ConfigurationProvider;
 import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
+import org.apache.hadoop.ozone.s3.LocalS3CorsPolicy;
 import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.ratis.util.TimeDuration;
@@ -532,6 +533,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     // prepareStorageLayout(), which clears the data dir in format mode ALWAYS.
     requireSupportedDatanodeCount();
     validateBuckets();
+    validateCorsConfig();
     validateEndpointFile();
     validateStorageLayout();
     OzoneConfiguration conf = new OzoneConfiguration(seedConfiguration);
@@ -1537,6 +1539,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private AsyncServiceStart<Gateway> startS3GatewayAsync(OzoneConfiguration conf, Duration startupTimeout) {
     configureLocalWeldThreadPool();
     LocalS3AuthVerifier localVerifier = createLocalS3AuthVerifier();
+    LocalS3CorsPolicy localCorsPolicy = config.resolveS3CorsPolicy();
     Gateway gateway = new Gateway();
     // startEmbeddedForLocal(), not call(): OzoneLocal owns the shutdown hook and passes any
     // in-memory local SigV4 verifier without touching OzoneConfiguration.
@@ -1545,7 +1548,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         TimeUnit.MINUTES.toMillis(5)));
     return AsyncServiceStart.launch("S3 Gateway", () -> {
       gateway.startEmbeddedForLocal(conf, localVerifier, () -> localS3TrafficReady,
-          this::isLocalS3ClusterReady, s3BootstrapToken, holdMillis);
+          this::isLocalS3ClusterReady, s3BootstrapToken, holdMillis, localCorsPolicy);
       return gateway;
     }, () -> {
       gateway.releaseLocalStartupGate(false);
@@ -1967,6 +1970,12 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
         throw new IOException("Initial --bucket name must not be empty.");
       }
       OmUtils.validateBucketName(bucket.getName(), true);
+    }
+  }
+
+  private void validateCorsConfig() throws IOException {
+    if (config.getCorsMode() == LocalOzoneClusterConfig.CorsMode.EXPLICIT && !config.isS3gEnabled()) {
+      throw new IOException("Explicit --cors-origin requires S3 Gateway to be enabled.");
     }
   }
 

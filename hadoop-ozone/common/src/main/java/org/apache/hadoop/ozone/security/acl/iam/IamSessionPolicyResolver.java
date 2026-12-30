@@ -1148,6 +1148,10 @@ public final class IamSessionPolicyResolver {
         EnumSet.of(READ), EnumSet.noneOf(ACLType.class)),
     GET_BUCKET_NOTIFICATION("s3:GetBucketNotification", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
         EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_ENCRYPTION("s3:GetEncryptionConfiguration", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ),
+        EnumSet.noneOf(ACLType.class)),
+    GET_BUCKET_OBJECT_LOCK_CONFIGURATION("s3:GetBucketObjectLockConfiguration", ActionKind.BUCKET, EnumSet.of(READ),
+        EnumSet.of(READ), EnumSet.noneOf(ACLType.class)),
     // Used for HeadBucket, ListObjects and ListObjectsV2 apis
     LIST_BUCKET("s3:ListBucket", ActionKind.BUCKET, EnumSet.of(READ), EnumSet.of(READ, LIST), EnumSet.of(READ)),
     // Used for ListObjectVersions API

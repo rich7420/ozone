@@ -117,7 +117,7 @@ public class Gateway extends GenericCli implements Callable<Void> {
    * that own the gateway lifecycle (such as {@code ozone local}).
    */
   public void startEmbedded() throws Exception {
-    startEmbeddedInternal(getOzoneConf(), null, null, null, null, 0L);
+    startEmbeddedInternal(getOzoneConf(), null, null, null, null, 0L, null);
   }
 
   /**
@@ -168,13 +168,28 @@ public class Gateway extends GenericCli implements Callable<Void> {
       BooleanSupplier localReadinessSupplier,
       @Nullable String localBootstrapToken,
       long startupHoldMillis) throws Exception {
+    startEmbeddedForLocal(conf, localAuthVerifier, localTrafficEnabled, localReadinessSupplier,
+        localBootstrapToken, startupHoldMillis, null);
+  }
+
+  /**
+   * Initializes and starts the S3 Gateway for {@code ozone local} with an optional local browser
+   * CORS policy installed after the local health/startup-gate filter and before Jersey auth.
+   */
+  public void startEmbeddedForLocal(OzoneConfiguration conf,
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      BooleanSupplier localTrafficEnabled,
+      BooleanSupplier localReadinessSupplier,
+      @Nullable String localBootstrapToken,
+      long startupHoldMillis,
+      @Nullable LocalS3CorsPolicy localCorsPolicy) throws Exception {
     Objects.requireNonNull(conf, "conf");
     Objects.requireNonNull(localTrafficEnabled, "localTrafficEnabled");
     Objects.requireNonNull(localReadinessSupplier, "localReadinessSupplier");
     validateLocalAuthConfiguration(conf, localAuthVerifier);
     OzoneConfigurationHolder.resetConfiguration();
     startEmbeddedInternal(new OzoneConfiguration(conf), localAuthVerifier, localTrafficEnabled,
-        localReadinessSupplier, localBootstrapToken, startupHoldMillis);
+        localReadinessSupplier, localBootstrapToken, startupHoldMillis, localCorsPolicy);
   }
 
   /**
@@ -217,7 +232,8 @@ public class Gateway extends GenericCli implements Callable<Void> {
       @Nullable BooleanSupplier localTrafficEnabled,
       @Nullable BooleanSupplier localReadinessSupplier,
       @Nullable String localBootstrapToken,
-      long startupHoldMillis) throws Exception {
+      long startupHoldMillis,
+      @Nullable LocalS3CorsPolicy localCorsPolicy) throws Exception {
     OzoneConfigurationHolder.setConfiguration(ozoneConfiguration);
     TracingUtil.installMdcContextStorage();
     TracingUtil.initTracing("S3gateway", OzoneConfigurationHolder.configuration());
@@ -238,8 +254,9 @@ public class Gateway extends GenericCli implements Callable<Void> {
       localReadinessCheck = null;
     }
     localHealthFilter = healthFilter;
+    LocalS3CorsFilter corsFilter = localCorsPolicy != null ? new LocalS3CorsFilter(localCorsPolicy) : null;
     httpServer = new S3GatewayHttpServer(
-        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier, healthFilter);
+        OzoneConfigurationHolder.configuration(), "s3gateway", localAuthVerifier, healthFilter, corsFilter);
     contentServer = new S3GatewayWebAdminServer(OzoneConfigurationHolder.configuration(), "s3g-web");
     stsServer = new S3STSHttpServer(OzoneConfigurationHolder.configuration(), "s3g-sts");
     metrics = S3GatewayMetrics.create(OzoneConfigurationHolder.configuration());

@@ -31,9 +31,13 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -139,6 +143,14 @@ class TestLocalOzoneS3 {
         assertTrue(notif.topicConfigurations().isEmpty());
         assertTrue(notif.queueConfigurations().isEmpty());
         assertTrue(notif.lambdaFunctionConfigurations().isEmpty());
+        S3Exception encEx = assertThrows(S3Exception.class,
+            () -> s3.getBucketEncryption(b -> b.bucket("auth-smoke")));
+        assertEquals(404, encEx.statusCode());
+        assertEquals("ServerSideEncryptionConfigurationNotFoundError", encEx.awsErrorDetails().errorCode());
+        S3Exception lockEx = assertThrows(S3Exception.class,
+            () -> s3.getObjectLockConfiguration(b -> b.bucket("auth-smoke")));
+        assertEquals(404, lockEx.statusCode());
+        assertEquals("ObjectLockConfigurationNotFoundError", lockEx.awsErrorDetails().errorCode());
 
         // Streamed InputStream triggers AWS SDK v2 signed chunked upload (STREAMING-AWS4-HMAC-SHA256-PAYLOAD*).
         byte[] streamedBytes = "streamed-payload-original".getBytes(UTF_8);
@@ -175,6 +187,9 @@ class TestLocalOzoneS3 {
       HttpResult unauth = sendRawRequest(cluster.getS3Endpoint() + "/auth-smoke", "GET", null, null);
       assertEquals(403, unauth.status);
       assertTrue(unauth.body.contains("<Code>AccessDenied</Code>"), unauth.body);
+
+      // Default embedded local CORS allows loopback preflight without auth and rejects external origins.
+      assertDefaultCorsPreflight(cluster.getS3Endpoint() + "/auth-smoke/object");
 
       // Tampered signed chunk upload -> 403 SignatureDoesNotMatch and original object remains intact.
       HttpResult tamperedChunk = sendTamperedSignedChunkPut(
@@ -433,7 +448,8 @@ class TestLocalOzoneS3 {
 
     try (LocalOzoneCluster cluster = new LocalOzoneCluster(config, conf)) {
       LocalOzoneCluster.PreparedConfiguration prepared = cluster.prepareConfiguration();
-      assertTrue(prepared.getConfiguration().getBoolean(LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
+      assertTrue(prepared.getConfiguration().getBoolean(
+          LocalOzoneCluster.CLIENT_HBASE_ENHANCEMENTS_ALLOWED_KEY, false));
       assertTrue(prepared.getConfiguration().getBoolean(
           LocalOzoneCluster.CLIENT_STREAM_PUTBLOCK_PIGGYBACKING_KEY, false));
       cluster.start();
@@ -492,6 +508,33 @@ class TestLocalOzoneS3 {
       assertTrue(ex.getMessage().contains("ozone.security.enabled"), ex.getMessage());
     }
     assertTrue(Files.exists(marker), "FormatMode.ALWAYS must not wipe data dir when security validation fails");
+  }
+
+  private static void assertDefaultCorsPreflight(String objectUrl) throws Exception {
+    HttpClient corsClient = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_1_1)
+        .connectTimeout(Duration.ofSeconds(5))
+        .build();
+    HttpResponse<String> corsOk = corsClient.send(
+        HttpRequest.newBuilder(URI.create(objectUrl))
+            .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+            .header("Origin", "http://localhost:3000")
+            .header("Access-Control-Request-Method", "PUT")
+            .header("Access-Control-Request-Headers", "authorization, content-type")
+            .build(),
+        HttpResponse.BodyHandlers.ofString(UTF_8));
+    assertEquals(204, corsOk.statusCode(), corsOk.body());
+    assertEquals("http://localhost:3000", corsOk.headers().firstValue("Access-Control-Allow-Origin").orElse(null));
+
+    HttpResponse<String> corsBad = corsClient.send(
+        HttpRequest.newBuilder(URI.create(objectUrl))
+            .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+            .header("Origin", "http://localhost.evil.com")
+            .header("Access-Control-Request-Method", "GET")
+            .build(),
+        HttpResponse.BodyHandlers.ofString(UTF_8));
+    assertEquals(403, corsBad.statusCode(), corsBad.body());
+    assertTrue(corsBad.headers().firstValue("Access-Control-Allow-Origin").isEmpty());
   }
 
   private static void assertBucketRoundTrip(String endpoint, String bucket, String accessKey, String secretKey) {

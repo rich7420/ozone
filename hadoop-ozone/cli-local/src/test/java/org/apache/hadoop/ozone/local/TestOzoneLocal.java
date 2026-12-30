@@ -1012,6 +1012,63 @@ class TestOzoneLocal {
     assertThat(result.err).contains("--datanodes");
   }
 
+  @Test
+  void resolveConfigHandlesCorsDefaultsExplicitOriginsAndConflicts() throws Exception {
+    assertEnvDefault("corsEnabled", OzoneLocal.ENV_CORS, LocalOzoneClusterConfig.DEFAULT_CORS_ENABLED_VALUE);
+
+    LocalOzoneClusterConfig defaultAuth = resolveWithFallbackDefaults();
+    assertEquals(LocalOzoneClusterConfig.CorsMode.DEFAULT, defaultAuth.getCorsMode());
+    assertTrue(defaultAuth.resolveS3CorsPolicy().isLoopbackOnly());
+
+    LocalOzoneClusterConfig defaultNoAuth = resolveWithFallbackDefaults("--no-s3-auth");
+    assertEquals(LocalOzoneClusterConfig.CorsMode.DEFAULT, defaultNoAuth.getCorsMode());
+    assertNull(defaultNoAuth.resolveS3CorsPolicy());
+
+    LocalOzoneClusterConfig explicitNoAuth = resolveWithFallbackDefaults(
+        "--no-s3-auth", "--cors-origin", "http://app.local:80,https://studio.local:8443",
+        "--cors-origin", "http://app.local");
+    assertEquals(LocalOzoneClusterConfig.CorsMode.EXPLICIT, explicitNoAuth.getCorsMode());
+    assertEquals(List.of("http://app.local", "https://studio.local:8443"), explicitNoAuth.getCorsOrigins());
+    assertEquals("http://app.local", explicitNoAuth.resolveS3CorsPolicy().resolveAllowOrigin("http://app.local"));
+
+    LocalOzoneClusterConfig wildcard = resolveWithFallbackDefaults("--cors-origin", "*");
+    assertTrue(wildcard.resolveS3CorsPolicy().isWildcard());
+
+    LocalOzoneClusterConfig disabled = resolveWithFallbackDefaults("--no-cors");
+    assertEquals(LocalOzoneClusterConfig.CorsMode.DISABLED, disabled.getCorsMode());
+    assertNull(disabled.resolveS3CorsPolicy());
+
+    // Environment variable OZONE_LOCAL_CORS_ORIGINS applies by default, and CLI --no-cors overrides it.
+    OzoneLocal.RunCommand envCmd = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_CORS_ORIGINS.equals(name) ? "http://localhost:5173, https://dev.local" : null;
+      }
+    };
+    new CommandLine(envCmd).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs();
+    LocalOzoneClusterConfig envConfig = envCmd.resolveConfig();
+    assertEquals(LocalOzoneClusterConfig.CorsMode.EXPLICIT, envConfig.getCorsMode());
+    assertEquals(List.of("http://localhost:5173", "https://dev.local"), envConfig.getCorsOrigins());
+
+    OzoneLocal.RunCommand overrideCmd = new OzoneLocal.RunCommand() {
+      @Override
+      String envValue(String name) {
+        return OzoneLocal.ENV_CORS_ORIGINS.equals(name) ? "http://localhost:5173" : null;
+      }
+    };
+    new CommandLine(overrideCmd).setDefaultValueProvider(new RunCommandFallbackDefaults()).parseArgs("--no-cors");
+    assertEquals(LocalOzoneClusterConfig.CorsMode.DISABLED, overrideCmd.resolveConfig().getCorsMode());
+
+    assertThrows(IllegalArgumentException.class,
+        () -> resolveWithFallbackDefaults("--no-cors", "--cors-origin", "http://localhost:3000"));
+    assertThrows(IllegalArgumentException.class,
+        () -> resolveWithFallbackDefaults("--no-s3g", "--cors-origin", "http://localhost:3000"));
+    assertThrows(IllegalArgumentException.class,
+        () -> resolveWithFallbackDefaults("--cors-origin", "http://localhost:3000/path"));
+    assertThrows(IllegalArgumentException.class,
+        () -> resolveWithFallbackDefaults("--cors-origin", ""));
+  }
+
   private static LocalOzoneClusterConfig resolve(String... args) {
     OzoneLocal.RunCommand command = new OzoneLocal.RunCommand();
     new CommandLine(command).parseArgs(args);
@@ -1205,6 +1262,8 @@ class TestOzoneLocal {
         return LocalOzoneClusterConfig.LOCAL_S3_REGION;
       } else if ("--s3-auth".equals(option)) {
         return LocalOzoneClusterConfig.DEFAULT_S3_AUTH_ENABLED_VALUE;
+      } else if ("--cors".equals(option)) {
+        return LocalOzoneClusterConfig.DEFAULT_CORS_ENABLED_VALUE;
       } else if ("--recon".equals(option)) {
         return LocalOzoneClusterConfig.DEFAULT_RECON_ENABLED_VALUE;
       } else if ("--ephemeral".equals(option)) {

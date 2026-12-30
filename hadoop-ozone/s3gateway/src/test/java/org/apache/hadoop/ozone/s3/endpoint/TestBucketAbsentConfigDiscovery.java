@@ -68,7 +68,9 @@ public class TestBucketAbsentConfigDiscovery {
         Arguments.of(QueryParams.CORS, S3ErrorTable.NO_SUCH_CORS_CONFIGURATION),
         Arguments.of(QueryParams.POLICY, S3ErrorTable.NO_SUCH_BUCKET_POLICY),
         Arguments.of(QueryParams.OWNERSHIP_CONTROLS, S3ErrorTable.OWNERSHIP_CONTROLS_NOT_FOUND),
-        Arguments.of(QueryParams.PUBLIC_ACCESS_BLOCK, S3ErrorTable.NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION));
+        Arguments.of(QueryParams.PUBLIC_ACCESS_BLOCK, S3ErrorTable.NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION),
+        Arguments.of(QueryParams.ENCRYPTION, S3ErrorTable.SERVER_SIDE_ENCRYPTION_CONFIGURATION_NOT_FOUND),
+        Arguments.of(QueryParams.OBJECT_LOCK, S3ErrorTable.OBJECT_LOCK_CONFIGURATION_NOT_FOUND));
   }
 
   private static Stream<String> allDiscoverySubresources() {
@@ -77,7 +79,9 @@ public class TestBucketAbsentConfigDiscovery {
         QueryParams.POLICY,
         QueryParams.OWNERSHIP_CONTROLS,
         QueryParams.PUBLIC_ACCESS_BLOCK,
-        QueryParams.NOTIFICATION);
+        QueryParams.NOTIFICATION,
+        QueryParams.ENCRYPTION,
+        QueryParams.OBJECT_LOCK);
   }
 
   @ParameterizedTest
@@ -99,6 +103,29 @@ public class TestBucketAbsentConfigDiscovery {
     BucketNotificationResponse entity = assertInstanceOf(BucketNotificationResponse.class, response.getEntity());
     assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
         + "<NotificationConfiguration xmlns=\"" + S3Consts.S3_XML_NAMESPACE + "\"/>", marshal(entity));
+  }
+
+  @Test
+  public void getEncryptionReturnsKmsConfigurationForEncryptedBucket() throws Exception {
+    String encryptedBucket = "encrypted-discovery-bucket";
+    clientStub.getObjectStore().getS3Volume().createBucket(
+        encryptedBucket, BucketArgs.newBuilder().setBucketEncryptionKey("local-kms-key").build());
+    bucketEndpoint.queryParamsForTest().set(QueryParams.ENCRYPTION, "");
+
+    Response response = bucketEndpoint.get(encryptedBucket);
+
+    assertEquals(HTTP_OK, response.getStatus());
+    assertEquals(MediaType.APPLICATION_XML_TYPE, response.getMediaType());
+    BucketEncryptionResponse entity = assertInstanceOf(BucketEncryptionResponse.class, response.getEntity());
+    assertEquals(ServerSideEncryption.AWS_KMS, entity.getRule().getApplyByDefault().getSseAlgorithm());
+    assertEquals("local-kms-key", entity.getRule().getApplyByDefault().getKmsMasterKeyId());
+    assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        + "<ServerSideEncryptionConfiguration xmlns=\"" + S3Consts.S3_XML_NAMESPACE + "\">"
+        + "<Rule><ApplyServerSideEncryptionByDefault>"
+        + "<SSEAlgorithm>aws:kms</SSEAlgorithm>"
+        + "<KMSMasterKeyID>local-kms-key</KMSMasterKeyID>"
+        + "</ApplyServerSideEncryptionByDefault></Rule>"
+        + "</ServerSideEncryptionConfiguration>", marshal(entity));
   }
 
   @ParameterizedTest
@@ -136,8 +163,8 @@ public class TestBucketAbsentConfigDiscovery {
     assertNotNull(clientStub.getObjectStore().getS3Bucket(BUCKET_NAME));
   }
 
-  private static String marshal(BucketNotificationResponse response) throws Exception {
-    JAXBContext context = JAXBContext.newInstance(BucketNotificationResponse.class);
+  private static String marshal(Object response) throws Exception {
+    JAXBContext context = JAXBContext.newInstance(response.getClass());
     Marshaller marshaller = context.createMarshaller();
     StringWriter writer = new StringWriter();
     marshaller.marshal(response, writer);

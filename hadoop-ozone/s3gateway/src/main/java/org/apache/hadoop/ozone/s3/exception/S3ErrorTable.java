@@ -182,6 +182,14 @@ public enum S3ErrorTable {
   NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION(
       "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found", HTTP_NOT_FOUND),
 
+  SERVER_SIDE_ENCRYPTION_CONFIGURATION_NOT_FOUND(
+      "ServerSideEncryptionConfigurationNotFoundError",
+      "The server side encryption configuration was not found", HTTP_NOT_FOUND),
+
+  OBJECT_LOCK_CONFIGURATION_NOT_FOUND(
+      "ObjectLockConfigurationNotFoundError",
+      "Object Lock configuration does not exist for this bucket", HTTP_NOT_FOUND),
+
   MALFORMED_XML(
       "MalformedXML", "The XML you provided was not well-formed or did not " +
       "validate against our published schema", HTTP_BAD_REQUEST),

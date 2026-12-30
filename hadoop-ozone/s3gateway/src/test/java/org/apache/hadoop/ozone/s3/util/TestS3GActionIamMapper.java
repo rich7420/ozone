@@ -43,6 +43,9 @@ public class TestS3GActionIamMapper {
     assertEquals("GetBucketPublicAccessBlock",
         S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_PUBLIC_ACCESS_BLOCK));
     assertEquals("GetBucketNotification", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_NOTIFICATION));
+    assertEquals("GetEncryptionConfiguration", S3GActionIamMapper.toS3ActionString(S3GAction.GET_BUCKET_ENCRYPTION));
+    assertEquals("GetBucketObjectLockConfiguration",
+        S3GActionIamMapper.toS3ActionString(S3GAction.GET_OBJECT_LOCK_CONFIGURATION));
     assertEquals("PutBucketAcl", S3GActionIamMapper.toS3ActionString(S3GAction.PUT_ACL));
     assertEquals("ListBucketMultipartUploads", S3GActionIamMapper.toS3ActionString(S3GAction.LIST_MULTIPART_UPLOAD));
     assertEquals("DeleteObject", S3GActionIamMapper.toS3ActionString(S3GAction.MULTI_DELETE));

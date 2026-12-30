@@ -54,10 +54,10 @@ public class TestBucketNotImplemented {
   /** Bucket subresources that are not implemented for any HTTP method. */
   private static Stream<String> subresources() {
     return Stream.of(QueryParams.ABAC, QueryParams.ACCELERATE, QueryParams.ANALYTICS,
-        QueryParams.DELETE, QueryParams.ENCRYPTION, QueryParams.INTELLIGENT_TIERING, QueryParams.INVENTORY,
+        QueryParams.DELETE, QueryParams.INTELLIGENT_TIERING, QueryParams.INVENTORY,
         QueryParams.LOGGING, QueryParams.METADATA_ANNOTATION_TABLE,
         QueryParams.METADATA_CONFIGURATION, QueryParams.METADATA_INVENTORY_TABLE, QueryParams.METADATA_JOURNAL_TABLE,
-        QueryParams.METADATA_TABLE, QueryParams.METRICS, QueryParams.OBJECT_LOCK,
+        QueryParams.METADATA_TABLE, QueryParams.METRICS,
         QueryParams.POLICY_STATUS, QueryParams.REPLICATION, QueryParams.REQUEST_PAYMENT, QueryParams.SESSION,
         QueryParams.WEBSITE);
   }
@@ -69,7 +69,8 @@ public class TestBucketNotImplemented {
     return Stream.concat(subresources(),
         Stream.of(QueryParams.LOCATION, QueryParams.UPLOADS, QueryParams.VERSIONING, QueryParams.VERSIONS,
             QueryParams.CORS, QueryParams.POLICY, QueryParams.OWNERSHIP_CONTROLS,
-            QueryParams.PUBLIC_ACCESS_BLOCK, QueryParams.NOTIFICATION));
+            QueryParams.PUBLIC_ACCESS_BLOCK, QueryParams.NOTIFICATION, QueryParams.ENCRYPTION,
+            QueryParams.OBJECT_LOCK));
   }
 
   /** Same as {@link #putSubresources()}, plus acl, for which only GET and PUT are implemented. */

@@ -38,9 +38,11 @@ import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.DELETE_OBJECT_TAGGING;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_ACL;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_CORS;
+import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_ENCRYPTION;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_LIFECYCLE;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_LOCATION;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_NOTIFICATION;
+import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_OBJECT_LOCK_CONFIGURATION;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_OWNERSHIP_CONTROLS;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_POLICY;
 import static org.apache.hadoop.ozone.security.acl.iam.IamSessionPolicyResolver.S3Action.GET_BUCKET_PUBLIC_ACCESS_BLOCK;
@@ -96,7 +98,7 @@ public class TestIamSessionPolicyResolver {
   private static final Set<String> ALL_BUCKET_ACTIONS = strSet(
       "CreateBucket", "DeleteBucket", "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetBucketVersioning",
       "GetBucketCORS", "GetBucketPolicy", "GetBucketOwnershipControls", "GetBucketPublicAccessBlock",
-      "GetBucketNotification",
+      "GetBucketNotification", "GetEncryptionConfiguration", "GetBucketObjectLockConfiguration",
       "GetLifecycleConfiguration", "ListBucket", "ListBucketMultipartUploads", "ListBucketVersions", "PutBucketAcl",
       "PutBucketTagging", "PutLifecycleConfiguration");
 
@@ -825,7 +827,8 @@ public class TestIamSessionPolicyResolver {
     assertThat(getActions).containsOnly(
         GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_VERSIONING, GET_BUCKET_CORS, GET_BUCKET_POLICY, GET_BUCKET_OWNERSHIP_CONTROLS,
-        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_LIFECYCLE);
+        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_ENCRYPTION,
+        GET_BUCKET_OBJECT_LOCK_CONFIGURATION, GET_BUCKET_LIFECYCLE);
 
     // Verify s3:Put* contains Put actions
     final Set<S3Action> putActions = caseInsensitiveS3ActionMap.get("s3:put*");
@@ -909,14 +912,16 @@ public class TestIamSessionPolicyResolver {
     assertThat(result).containsOnly(
         GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_VERSIONING, GET_BUCKET_CORS, GET_BUCKET_POLICY, GET_BUCKET_OWNERSHIP_CONTROLS,
-        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_LIFECYCLE);
+        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_ENCRYPTION,
+        GET_BUCKET_OBJECT_LOCK_CONFIGURATION, GET_BUCKET_LIFECYCLE);
 
     // Ensure it is case-insensitive
     final Set<S3Action> resultCi = mapPolicyActionsToS3Actions(Collections.singleton("s3:gET*"));
     assertThat(resultCi).containsOnly(
         GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_VERSIONING, GET_BUCKET_CORS, GET_BUCKET_POLICY, GET_BUCKET_OWNERSHIP_CONTROLS,
-        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_LIFECYCLE);
+        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_ENCRYPTION,
+        GET_BUCKET_OBJECT_LOCK_CONFIGURATION, GET_BUCKET_LIFECYCLE);
   }
 
   @Test
@@ -948,7 +953,8 @@ public class TestIamSessionPolicyResolver {
     assertThat(result).containsOnly(
         GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_VERSIONING, GET_BUCKET_CORS, GET_BUCKET_POLICY, GET_BUCKET_OWNERSHIP_CONTROLS,
-        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_LIFECYCLE);
+        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_ENCRYPTION,
+        GET_BUCKET_OBJECT_LOCK_CONFIGURATION, GET_BUCKET_LIFECYCLE);
   }
 
   @Test
@@ -957,7 +963,8 @@ public class TestIamSessionPolicyResolver {
     assertThat(result).containsOnly(
         GET_OBJECT, GET_OBJECT_ATTRIBUTES, GET_BUCKET_ACL, GET_BUCKET_LOCATION, GET_OBJECT_TAGGING, GET_BUCKET_TAGGING,
         GET_BUCKET_VERSIONING, GET_BUCKET_CORS, GET_BUCKET_POLICY, GET_BUCKET_OWNERSHIP_CONTROLS,
-        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_LIFECYCLE, PUT_OBJECT, PUT_OBJECT_TAGGING,
+        GET_BUCKET_PUBLIC_ACCESS_BLOCK, GET_BUCKET_NOTIFICATION, GET_BUCKET_ENCRYPTION,
+        GET_BUCKET_OBJECT_LOCK_CONFIGURATION, GET_BUCKET_LIFECYCLE, PUT_OBJECT, PUT_OBJECT_TAGGING,
         PUT_BUCKET_ACL, PUT_BUCKET_TAGGING, PUT_BUCKET_LIFECYCLE);
   }
 
@@ -2734,7 +2741,7 @@ public class TestIamSessionPolicyResolver {
             bucketSet, bucketAcls, strSet(
                 "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetBucketVersioning",
                 "GetBucketCORS", "GetBucketPolicy", "GetBucketOwnershipControls", "GetBucketPublicAccessBlock",
-                "GetBucketNotification",
+                "GetBucketNotification", "GetEncryptionConfiguration", "GetBucketObjectLockConfiguration",
                 "GetLifecycleConfiguration", "GetObject",
                 "GetObjectAttributes",
                 "GetObjectTagging")));
@@ -2748,7 +2755,7 @@ public class TestIamSessionPolicyResolver {
             objSet(volume()), acls(READ), strSet(
                 "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetBucketVersioning",
                 "GetBucketCORS", "GetBucketPolicy", "GetBucketOwnershipControls", "GetBucketPublicAccessBlock",
-                "GetBucketNotification",
+                "GetBucketNotification", "GetEncryptionConfiguration", "GetBucketObjectLockConfiguration",
                 "GetLifecycleConfiguration", "GetObject",
                 "GetObjectAttributes",
                 "GetObjectTagging")));
@@ -2761,7 +2768,7 @@ public class TestIamSessionPolicyResolver {
             bucketSet, bucketAcls, strSet(
                 "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetBucketVersioning",
                 "GetBucketCORS", "GetBucketPolicy", "GetBucketOwnershipControls", "GetBucketPublicAccessBlock",
-                "GetBucketNotification",
+                "GetBucketNotification", "GetEncryptionConfiguration", "GetBucketObjectLockConfiguration",
                 "GetLifecycleConfiguration", "GetObject",
                 "GetObjectAttributes",
                 "GetObjectTagging")));
@@ -2774,7 +2781,7 @@ public class TestIamSessionPolicyResolver {
             objSet(volume()), acls(READ), strSet(
                 "GetBucketAcl", "GetBucketLocation", "GetBucketTagging", "GetBucketVersioning",
                 "GetBucketCORS", "GetBucketPolicy", "GetBucketOwnershipControls", "GetBucketPublicAccessBlock",
-                "GetBucketNotification",
+                "GetBucketNotification", "GetEncryptionConfiguration", "GetBucketObjectLockConfiguration",
                 "GetLifecycleConfiguration", "GetObject",
                 "GetObjectAttributes",
                 "GetObjectTagging")));

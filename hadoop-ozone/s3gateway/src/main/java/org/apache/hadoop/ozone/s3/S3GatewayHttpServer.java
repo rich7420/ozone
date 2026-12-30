@@ -53,22 +53,33 @@ public class S3GatewayHttpServer extends BaseHttpServer {
 
   public S3GatewayHttpServer(MutableConfigurationSource conf, String name)
       throws IOException {
-    this(conf, name, null, null);
+    this(conf, name, null, null, null);
   }
 
   S3GatewayHttpServer(MutableConfigurationSource conf, String name,
       @Nullable LocalS3AuthVerifier localAuthVerifier) throws IOException {
-    this(conf, name, localAuthVerifier, null);
+    this(conf, name, localAuthVerifier, null, null);
   }
 
   S3GatewayHttpServer(MutableConfigurationSource conf, String name,
       @Nullable LocalS3AuthVerifier localAuthVerifier,
       @Nullable LocalS3HealthFilter localHealthFilter) throws IOException {
+    this(conf, name, localAuthVerifier, localHealthFilter, null);
+  }
+
+  S3GatewayHttpServer(MutableConfigurationSource conf, String name,
+      @Nullable LocalS3AuthVerifier localAuthVerifier,
+      @Nullable LocalS3HealthFilter localHealthFilter,
+      @Nullable LocalS3CorsFilter localCorsFilter) throws IOException {
     super(conf, name);
     if (isEnabled()) {
       WeldCdiIntegration.enable(getWebAppContext(), name);
       if (localHealthFilter != null) {
         getWebAppContext().addFilter(new FilterHolder(localHealthFilter), "/*",
+            EnumSet.of(DispatcherType.REQUEST));
+      }
+      if (localCorsFilter != null) {
+        getWebAppContext().addFilter(new FilterHolder(localCorsFilter), "/*",
             EnumSet.of(DispatcherType.REQUEST));
       }
       if (localAuthVerifier != null) {

@@ -23,11 +23,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
+import org.apache.hadoop.ozone.s3.LocalS3CorsPolicy;
 
 /**
  * Configuration for a local Ozone cluster runtime.
@@ -50,6 +53,7 @@ public final class LocalOzoneClusterConfig {
   static final String DEFAULT_PORT_VALUE = "0";
   static final String DEFAULT_S3G_ENABLED_VALUE = "true";
   static final String DEFAULT_S3_AUTH_ENABLED_VALUE = "true";
+  static final String DEFAULT_CORS_ENABLED_VALUE = "true";
   static final String DEFAULT_RECON_ENABLED_VALUE = "false";
   static final String DEFAULT_EPHEMERAL_VALUE = "false";
   static final String DEFAULT_STARTUP_TIMEOUT_VALUE = "PT2M";
@@ -107,6 +111,8 @@ public final class LocalOzoneClusterConfig {
   private final Duration startupTimeout;
   private final List<BucketSpec> bucketSpecs;
   private final List<String> buckets;
+  private final CorsMode corsMode;
+  private final List<String> corsOrigins;
   private final Path endpointFile;
 
   private LocalOzoneClusterConfig(Builder builder) {
@@ -144,8 +150,36 @@ public final class LocalOzoneClusterConfig {
       bucketNames.add(spec.getName());
     }
     buckets = Collections.unmodifiableList(bucketNames);
+    CorsMode requestedCorsMode = Objects.requireNonNull(builder.corsMode, "corsMode");
+    if (requestedCorsMode == CorsMode.DISABLED) {
+      if (!builder.corsOrigins.isEmpty()) {
+        throw new IllegalArgumentException("Disabled CORS cannot be combined with explicit CORS origins.");
+      }
+      corsMode = CorsMode.DISABLED;
+      corsOrigins = Collections.emptyList();
+    } else if (requestedCorsMode == CorsMode.EXPLICIT || !builder.corsOrigins.isEmpty()) {
+      corsOrigins = normalizeCorsOrigins(builder.corsOrigins);
+      if (corsOrigins.isEmpty()) {
+        throw new IllegalArgumentException("At least one CORS origin must be specified.");
+      }
+      corsMode = CorsMode.EXPLICIT;
+    } else {
+      corsMode = CorsMode.DEFAULT;
+      corsOrigins = Collections.emptyList();
+    }
     endpointFile = builder.endpointFile != null
         ? builder.endpointFile.toAbsolutePath().normalize() : null;
+  }
+
+  private static List<String> normalizeCorsOrigins(List<String> rawOrigins) {
+    if (rawOrigins == null || rawOrigins.isEmpty()) {
+      return Collections.emptyList();
+    }
+    Set<String> normalized = new LinkedHashSet<>();
+    for (String raw : rawOrigins) {
+      normalized.add(LocalS3CorsPolicy.validateAndNormalizeOrigin(raw));
+    }
+    return Collections.unmodifiableList(new ArrayList<>(normalized));
   }
 
   static String validateS3AccessKey(String accessKey) {
@@ -187,9 +221,7 @@ public final class LocalOzoneClusterConfig {
       } else if (existing.getLayout() != spec.getLayout()) {
         if (existing.getLayout() == BucketLayoutMode.DEFAULT && spec.getLayout() == BucketLayoutMode.OBS) {
           deduplicated.put(spec.getName(), spec);
-        } else if (existing.getLayout() == BucketLayoutMode.OBS && spec.getLayout() == BucketLayoutMode.DEFAULT) {
-          // Keep explicit OBS specification.
-        } else {
+        } else if (!(existing.getLayout() == BucketLayoutMode.OBS && spec.getLayout() == BucketLayoutMode.DEFAULT)) {
           throw new IllegalArgumentException("Conflicting layouts for --bucket '" + spec.getName()
               + "': " + existing.getLayout().name().toLowerCase(Locale.ROOT)
               + " vs " + spec.getLayout().name().toLowerCase(Locale.ROOT) + ".");
@@ -341,6 +373,38 @@ public final class LocalOzoneClusterConfig {
   }
 
   /**
+   * Returns the CORS policy mode for the embedded local S3 Gateway.
+   */
+  public CorsMode getCorsMode() {
+    return corsMode;
+  }
+
+  /**
+   * Returns the normalized explicit CORS origins when {@link #getCorsMode()} is
+   * {@link CorsMode#EXPLICIT}, or an empty list otherwise.
+   */
+  public List<String> getCorsOrigins() {
+    return corsOrigins;
+  }
+
+  /**
+   * Resolves the effective embedded local S3 CORS policy, or {@code null} when CORS is disabled.
+   *
+   * <p>In {@link CorsMode#DEFAULT} mode, exact loopback origins are permitted when local S3 SigV4
+   * authentication is active; when {@code --no-s3-auth} is set, CORS stays disabled unless origins
+   * are explicitly configured.
+   */
+  LocalS3CorsPolicy resolveS3CorsPolicy() {
+    if (!s3gEnabled || corsMode == CorsMode.DISABLED) {
+      return null;
+    }
+    if (corsMode == CorsMode.EXPLICIT) {
+      return LocalS3CorsPolicy.ofOrigins(corsOrigins);
+    }
+    return s3AuthEnabled ? LocalS3CorsPolicy.loopbackOnly() : null;
+  }
+
+  /**
    * Returns the path where runtime endpoints and credentials should be written, or null if disabled.
    */
   public Path getEndpointFile() {
@@ -353,6 +417,18 @@ public final class LocalOzoneClusterConfig {
 
   public static Builder builder(Path dataDir) {
     return new Builder(dataDir);
+  }
+
+  /**
+   * Browser CORS policy mode for the embedded local S3 Gateway.
+   */
+  public enum CorsMode {
+    /** Allow exact loopback origins when local S3 auth is enabled; disabled when {@code --no-s3-auth} is set. */
+    DEFAULT,
+    /** Allow only the explicitly configured origin list (or {@code *}). */
+    EXPLICIT,
+    /** Disable built-in local S3 CORS handling completely. */
+    DISABLED
   }
 
   /**
@@ -539,6 +615,8 @@ public final class LocalOzoneClusterConfig {
     private DurabilityMode durabilityMode;
     private Duration startupTimeout = DEFAULT_STARTUP_TIMEOUT;
     private List<String> buckets = new ArrayList<>();
+    private CorsMode corsMode = CorsMode.DEFAULT;
+    private List<String> corsOrigins = new ArrayList<>();
     private Path endpointFile;
 
     private Builder(Path dataDir) {
@@ -652,6 +730,25 @@ public final class LocalOzoneClusterConfig {
 
     public Builder addBucket(String value) {
       buckets.add(Objects.requireNonNull(value, "bucket"));
+      return this;
+    }
+
+    public Builder setCorsMode(CorsMode value) {
+      corsMode = Objects.requireNonNull(value, "corsMode");
+      return this;
+    }
+
+    public Builder setCorsOrigins(List<String> values) {
+      corsOrigins = values == null ? new ArrayList<>() : new ArrayList<>(values);
+      if (!corsOrigins.isEmpty()) {
+        corsMode = CorsMode.EXPLICIT;
+      }
+      return this;
+    }
+
+    public Builder addCorsOrigin(String value) {
+      corsOrigins.add(Objects.requireNonNull(value, "corsOrigin"));
+      corsMode = CorsMode.EXPLICIT;
       return this;
     }
 

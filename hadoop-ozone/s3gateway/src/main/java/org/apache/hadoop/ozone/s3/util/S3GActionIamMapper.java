@@ -63,6 +63,10 @@ public final class S3GActionIamMapper {
       return "GetBucketPublicAccessBlock";
     case GET_BUCKET_NOTIFICATION:
       return "GetBucketNotification";
+    case GET_BUCKET_ENCRYPTION:
+      return "GetEncryptionConfiguration";
+    case GET_OBJECT_LOCK_CONFIGURATION:
+      return "GetBucketObjectLockConfiguration";
     case PUT_ACL:
       return "PutBucketAcl";
     case GET_BUCKET_TAGGING:

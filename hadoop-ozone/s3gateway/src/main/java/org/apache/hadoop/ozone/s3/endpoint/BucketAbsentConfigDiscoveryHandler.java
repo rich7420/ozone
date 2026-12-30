@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.Set;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.ozone.audit.S3GAction;
 import org.apache.hadoop.ozone.client.OzoneBucket;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
@@ -28,16 +29,16 @@ import org.apache.hadoop.ozone.s3.exception.S3ErrorTable;
 import org.apache.hadoop.ozone.s3.util.S3Consts.QueryParams;
 
 /**
- * Handles read-only S3 bucket configuration discovery for subresources that Ozone does not
- * store ({@code ?cors}, {@code ?policy}, {@code ?ownershipControls}, {@code ?publicAccessBlock},
- * and {@code ?notification}).
+ * Handles read-only S3 bucket configuration discovery for subresources that Ozone does not store
+ * via S3 APIs ({@code ?cors}, {@code ?policy}, {@code ?ownershipControls},
+ * {@code ?publicAccessBlock}, {@code ?notification}, {@code ?encryption}, and
+ * {@code ?object-lock}).
  *
- * <p>Because Ozone has no stored configuration for these subresources, AWS-compatible clients
- * (such as Terraform, rclone, and AWS SDKs) expect standard S3 absent-state responses after
- * bucket existence, authorization, and expected-bucket-owner verification:
- * {@code 404} with the AWS-defined subresource error code for CORS/policy/ownership/PAB, and
- * {@code 200 <NotificationConfiguration/>} for notification. Mutating {@code PUT}/{@code DELETE}
- * requests continue to return {@code 501 NotImplemented}.
+ * <p>After bucket existence, authorization, and expected-bucket-owner verification, returns
+ * standard AWS S3 responses: {@code 404} with the AWS-defined subresource error code when absent,
+ * {@code 200 <NotificationConfiguration/>} for notification, and {@code 200
+ * <ServerSideEncryptionConfiguration>} for buckets configured with an Ozone KMS encryption key.
+ * Mutating {@code PUT}/{@code DELETE} requests continue to return {@code 501 NotImplemented}.
  */
 class BucketAbsentConfigDiscoveryHandler extends BucketOperationHandler {
 
@@ -46,7 +47,9 @@ class BucketAbsentConfigDiscoveryHandler extends BucketOperationHandler {
       QueryParams.POLICY,
       QueryParams.OWNERSHIP_CONTROLS,
       QueryParams.PUBLIC_ACCESS_BLOCK,
-      QueryParams.NOTIFICATION);
+      QueryParams.NOTIFICATION,
+      QueryParams.ENCRYPTION,
+      QueryParams.OBJECT_LOCK);
 
   @Override
   Response handleGetRequest(S3RequestContext context, String bucketName)
@@ -71,14 +74,29 @@ class BucketAbsentConfigDiscoveryHandler extends BucketOperationHandler {
       verifyBucketAccess(context, S3GAction.GET_BUCKET_NOTIFICATION, bucketName);
       return Response.ok(new BucketNotificationResponse(), MediaType.APPLICATION_XML_TYPE).build();
     }
+    if (queryParams().get(QueryParams.ENCRYPTION) != null) {
+      OzoneBucket bucket = verifyBucketAccess(context, S3GAction.GET_BUCKET_ENCRYPTION, bucketName);
+      String kmsKey = bucket.getEncryptionKeyName();
+      if (StringUtils.isEmpty(kmsKey)) {
+        throw S3ErrorTable.newError(S3ErrorTable.SERVER_SIDE_ENCRYPTION_CONFIGURATION_NOT_FOUND, bucketName);
+      }
+      return Response.ok(
+          new BucketEncryptionResponse(ServerSideEncryption.AWS_KMS, kmsKey),
+          MediaType.APPLICATION_XML_TYPE).build();
+    }
+    if (queryParams().get(QueryParams.OBJECT_LOCK) != null) {
+      verifyBucketAccess(context, S3GAction.GET_OBJECT_LOCK_CONFIGURATION, bucketName);
+      throw S3ErrorTable.newError(S3ErrorTable.OBJECT_LOCK_CONFIGURATION_NOT_FOUND, bucketName);
+    }
     return null;
   }
 
-  private void verifyBucketAccess(S3RequestContext context, S3GAction action, String bucketName)
+  private OzoneBucket verifyBucketAccess(S3RequestContext context, S3GAction action, String bucketName)
       throws IOException, OS3Exception {
     context.setAction(action);
     OzoneBucket bucket = context.getBucket(bucketName);
     S3Owner.verifyBucketOwnerCondition(getHeaders(), bucketName, bucket.getOwner());
+    return bucket;
   }
 
   @Override
