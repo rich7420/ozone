@@ -119,12 +119,6 @@ import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_OM_TRANSPORT_CLASS_D
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_FORCE_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_KEY;
 import static org.apache.hadoop.ozone.om.OMConfigKeys.OZONE_SERVER_DEFAULT_REPLICATION_TYPE_KEY;
-import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_DB_DIR;
-import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_HTTPS_BIND_HOST_KEY;
-import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_HTTP_BIND_HOST_KEY;
-import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_HTTP_ENABLED_KEY;
-import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_OM_SNAPSHOT_DB_DIR;
-import static org.apache.hadoop.ozone.recon.ReconServerConfigKeys.OZONE_RECON_SCM_DB_DIR;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_HTTPS_ADDRESS_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_HTTPS_BIND_HOST_KEY;
 import static org.apache.hadoop.ozone.s3.S3GatewayConfigKeys.OZONE_S3G_HTTP_ADDRESS_KEY;
@@ -214,8 +208,6 @@ import org.apache.hadoop.ozone.om.OMStorage;
 import org.apache.hadoop.ozone.om.OzoneManager;
 import org.apache.hadoop.ozone.om.helpers.BucketLayout;
 import org.apache.hadoop.ozone.om.protocolPB.OmTransportFactory;
-import org.apache.hadoop.ozone.recon.ConfigurationProvider;
-import org.apache.hadoop.ozone.recon.ReconServer;
 import org.apache.hadoop.ozone.s3.Gateway;
 import org.apache.hadoop.ozone.s3.LocalS3CorsPolicy;
 import org.apache.hadoop.ozone.s3.signature.LocalS3AuthVerifier;
@@ -378,6 +370,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private final LocalOzoneClusterConfig config;
   private final OzoneConfiguration seedConfiguration;
   private final BucketProvisioner bucketProvisioner;
+  private final CheckedSupplier<LocalReconController, IOException> reconControllerFactory;
   private final String s3BootstrapToken;
   private final Object lifecycleLock = new Object();
   private volatile boolean closed;
@@ -390,7 +383,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   private Gateway s3Gateway;
   private volatile boolean localS3TrafficReady;
   private volatile boolean localS3Ready;
-  private ReconServer reconServer;
+  private LocalReconController reconController;
   private final List<HddsDatanodeService> datanodes = new CopyOnWriteArrayList<>();
   private boolean previousMetricsMiniClusterMode;
   private boolean metricsMiniClusterModeEnabled;
@@ -400,20 +393,29 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
 
   public LocalOzoneCluster(LocalOzoneClusterConfig config,
       OzoneConfiguration seedConfiguration) {
-    this(config, seedConfiguration, null, UUID.randomUUID().toString());
+    this(config, seedConfiguration, null, LocalReconController::createIfAvailable, UUID.randomUUID().toString());
   }
 
   LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
       BucketProvisioner bucketProvisioner) {
     this(config, seedConfiguration, Objects.requireNonNull(bucketProvisioner, "bucketProvisioner"),
-        UUID.randomUUID().toString());
+        LocalReconController::createIfAvailable, UUID.randomUUID().toString());
+  }
+
+  LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
+      CheckedSupplier<LocalReconController, IOException> reconControllerFactory) {
+    this(config, seedConfiguration, null,
+        Objects.requireNonNull(reconControllerFactory, "reconControllerFactory"), UUID.randomUUID().toString());
   }
 
   private LocalOzoneCluster(LocalOzoneClusterConfig config, OzoneConfiguration seedConfiguration,
-      BucketProvisioner bucketProvisioner, String s3BootstrapToken) {
+      BucketProvisioner bucketProvisioner,
+      CheckedSupplier<LocalReconController, IOException> reconControllerFactory,
+      String s3BootstrapToken) {
     this.config = Objects.requireNonNull(config, "config");
     this.seedConfiguration = new OzoneConfiguration(
         Objects.requireNonNull(seedConfiguration, "seedConfiguration"));
+    this.reconControllerFactory = Objects.requireNonNull(reconControllerFactory, "reconControllerFactory");
     this.s3BootstrapToken = Objects.requireNonNull(s3BootstrapToken, "s3BootstrapToken");
     this.bucketProvisioner = bucketProvisioner != null ? bucketProvisioner
         : new LocalS3BucketProvisioner(
@@ -536,6 +538,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     validateCorsConfig();
     validateEndpointFile();
     validateStorageLayout();
+    LocalReconController resolvedReconController = config.isReconEnabled() ? reconControllerFactory.get() : null;
     OzoneConfiguration conf = new OzoneConfiguration(seedConfiguration);
     configureLocalDefaults(conf);
     validateLocalS3AuthConfig(conf);
@@ -550,7 +553,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     int scmPort = configureScm(conf, persistedPorts, portAllocator);
     int omPort = configureOm(conf, persistedPorts, portAllocator);
     int s3gPort = configureS3Gateway(conf, persistedPorts, portAllocator);
-    int reconPort = configureRecon(conf, persistedPorts, portAllocator);
+    int reconPort = configureRecon(conf, persistedPorts, portAllocator, resolvedReconController);
     List<OzoneConfiguration> datanodeConfigurations =
         configureDatanodes(conf, persistedPorts, portAllocator);
     validateAvailableDiskSpace(config.getDataDir(), conf, config.getFormatMode());
@@ -558,6 +561,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     prepareStorageLayout();
     createServiceDirectories();
     persistedPorts.store();
+    reconController = resolvedReconController;
     preparedConfiguration = new PreparedConfiguration(conf, scmPort, omPort, s3gPort, reconPort,
         datanodeConfigurations);
     return preparedConfiguration;
@@ -835,11 +839,10 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void stopRecon() {
-    ReconServer service = reconServer;
-    reconServer = null;
+    LocalReconController service = reconController;
+    reconController = null;
     if (service != null) {
       service.stop();
-      service.join();
     }
   }
 
@@ -1274,16 +1277,14 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private int configureRecon(OzoneConfiguration conf, PersistedPortState persistedPorts,
-      PortAllocator portAllocator) throws IOException {
+      PortAllocator portAllocator, LocalReconController controller) throws IOException {
     if (!config.isReconEnabled()) {
       return -1;
     }
     // getReconEndpoint() advertises this listener.
-    setLocalOverride(conf, OZONE_RECON_HTTP_ENABLED_KEY, true);
+    setLocalOverride(conf, controller.httpEnabledConfigKey(), true);
     Path reconDir = config.getDataDir().resolve(RECON_DIR_NAME);
-    conf.setIfUnset(OZONE_RECON_DB_DIR, reconDir.toString());
-    conf.setIfUnset(OZONE_RECON_OM_SNAPSHOT_DB_DIR, reconDir.toString());
-    conf.setIfUnset(OZONE_RECON_SCM_DB_DIR, reconDir.toString());
+    controller.configureStorageAndBindHosts(conf, reconDir, config.getBindHost());
 
     int reconHttpPort = reservePort(portAllocator, persistedPorts, RECON_HTTP_PORT_KEY, config.getReconPort());
     int reconHttpsPort = reservePort(portAllocator, persistedPorts, RECON_HTTPS_PORT_KEY, 0);
@@ -1293,9 +1294,7 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
     conf.set(OZONE_RECON_DATANODE_ADDRESS_KEY, address(config.getHost(), reconDatanodePort));
     conf.set(OZONE_RECON_DATANODE_BIND_HOST_KEY, config.getBindHost());
     conf.set(OZONE_RECON_HTTP_ADDRESS_KEY, address(config.getHost(), reconHttpPort));
-    conf.set(OZONE_RECON_HTTP_BIND_HOST_KEY, config.getBindHost());
     conf.set(OZONE_RECON_HTTPS_ADDRESS_KEY, address(config.getHost(), reconHttpsPort));
-    conf.set(OZONE_RECON_HTTPS_BIND_HOST_KEY, config.getBindHost());
     // Recon's start-up blocks until it leaves safe mode and an empty local cluster never leaves
     // it on its own, so the shipped 300s default would stall every start for five minutes.
     setLocalOverrideDuration(conf, OZONE_RECON_TASK_SAFEMODE_WAIT_THRESHOLD, "10s");
@@ -1759,13 +1758,12 @@ public final class LocalOzoneCluster implements LocalOzoneRuntime {
   }
 
   private void startRecon(OzoneConfiguration conf, Duration timeout, Duration totalTimeout) throws Exception {
-    // ReconServer reads ConfigurationProvider; setConfiguration() keeps the first value.
-    ConfigurationProvider.resetConfiguration();
-    ConfigurationProvider.setConfiguration(new OzoneConfiguration(conf));
-    ReconServer recon = new ReconServer();
-    recon.getCmd().parseArgs();
-    executeWithinStartupTimeout("Recon", recon::call, recon::stop, timeout, totalTimeout);
-    reconServer = recon;
+    LocalReconController controller = reconController;
+    if (controller == null) {
+      controller = reconControllerFactory.get();
+      reconController = controller;
+    }
+    controller.start(conf, timeout, totalTimeout);
   }
 
   private void waitForScmLeader(Duration timeout, Duration totalTimeout) throws Exception {

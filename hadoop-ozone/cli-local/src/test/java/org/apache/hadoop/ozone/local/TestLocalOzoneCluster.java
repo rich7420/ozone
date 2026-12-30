@@ -720,6 +720,36 @@ class TestLocalOzoneCluster {
     assertTrue(prepared.getDatanodeConfigurations().get(0).getBoolean(HDDS_DATANODE_HTTP_ENABLED_KEY, false));
   }
 
+  @Test
+  void missingReconClassFailsClearlyBeforeFormattingStorage() throws Exception {
+    ClassLoader reconHidingLoader = new ClassLoader(LocalReconController.class.getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (LocalReconController.RECON_SERVER_CLASS_NAME.equals(name)) {
+          throw new ClassNotFoundException(name);
+        }
+        return super.loadClass(name, resolve);
+      }
+    };
+
+    IOException loaderErr = assertThrows(IOException.class,
+        () -> LocalReconController.createIfAvailable(reconHidingLoader));
+    assertMessageContains(loaderErr, "Recon is not included in this distribution");
+
+    Path dataDir = tempDir.resolve("recon-missing-always");
+    Path marker = writeMarker(dataDir, "preserve-me");
+    LocalOzoneClusterConfig config = LocalOzoneClusterConfig.builder(dataDir)
+        .setReconEnabled(true)
+        .setFormatMode(LocalOzoneClusterConfig.FormatMode.ALWAYS)
+        .build();
+    try (LocalOzoneCluster cluster = new LocalOzoneCluster(config, new OzoneConfiguration(),
+        () -> LocalReconController.createIfAvailable(reconHidingLoader))) {
+      IOException err = assertThrows(IOException.class, cluster::prepareConfiguration);
+      assertMessageContains(err, "Recon is not included in this distribution");
+    }
+    assertTrue(Files.exists(marker), "FormatMode.ALWAYS must not wipe data dir when Recon is unavailable");
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {
       OZONE_SCM_HTTP_ENABLED_KEY,
