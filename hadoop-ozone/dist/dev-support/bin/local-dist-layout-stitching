@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: local-dist-layout-stitching --source <ozone-dist-dir> --output <output-dir> [OPTIONS]
+
+Builds a minimal headless distribution directory containing only the jars and
+scripts required for `ozone local` and `ozone fs`.
+
+Options:
+  --source <dir>              Built Ozone distribution directory (e.g. hadoop-ozone/dist/target/ozone-2.4.0-SNAPSHOT)
+  --output <dir>              Destination directory for the slim local layout (replaced if it exists)
+  --exclude-recon             Exclude Recon-only jars from ozone-cli-local.classpath and share/ozone/lib
+  --trim-rocksdb-arch <arch>  Strip non-target native libraries from rocksdbjni jar
+                              (e.g. linux64, linux-aarch64, linux64-musl, linux-aarch64-musl, osx-arm64, osx-x86_64)
+  -h, --help                  Show this help message
+EOF
+}
+
+SOURCE_DIR=""
+OUTPUT_DIR=""
+EXCLUDE_RECON=false
+TRIM_ROCKSDB_ARCH=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --source)
+      SOURCE_DIR="${2:-}"
+      shift 2
+      ;;
+    --output)
+      OUTPUT_DIR="${2:-}"
+      shift 2
+      ;;
+    --exclude-recon)
+      EXCLUDE_RECON=true
+      shift
+      ;;
+    --trim-rocksdb-arch)
+      TRIM_ROCKSDB_ARCH="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "${SOURCE_DIR}" || -z "${OUTPUT_DIR}" ]]; then
+  echo "ERROR: Both --source and --output are required." >&2
+  usage >&2
+  exit 1
+fi
+
+if [[ ! -d "${SOURCE_DIR}" ]]; then
+  echo "ERROR: Source directory does not exist: ${SOURCE_DIR}" >&2
+  exit 1
+fi
+
+SOURCE_DIR="$(cd "${SOURCE_DIR}" && pwd)"
+CP_DIR="${SOURCE_DIR}/share/ozone/classpath"
+LIB_DIR="${SOURCE_DIR}/share/ozone/lib"
+
+for required_cp in ozone-cli-local.classpath ozone-cli-other.classpath; do
+  if [[ ! -f "${CP_DIR}/${required_cp}" ]]; then
+    echo "ERROR: Missing classpath descriptor: ${CP_DIR}/${required_cp}" >&2
+    exit 1
+  fi
+done
+
+TMP_WORK="$(mktemp -d)"
+cleanup() {
+  rm -rf "${TMP_WORK}"
+}
+trap cleanup EXIT
+
+extract_classpath_entries() {
+  local cp_file="$1"
+  local raw
+  raw="$(cat "${cp_file}")"
+  raw="${raw#classpath=}"
+  printf '%s\n' "${raw}" | tr ':' '\n' | awk 'NF > 0'
+}
+
+extract_jar_names() {
+  local cp_file="$1"
+  extract_classpath_entries "${cp_file}" | awk -F'/' '{print $NF}' | sort -u
+}
+
+EXCLUDED_JARS_FILE="${TMP_WORK}/excluded_jars.txt"
+: > "${EXCLUDED_JARS_FILE}"
+
+if [[ "${EXCLUDE_RECON}" == true ]]; then
+  if [[ ! -f "${CP_DIR}/ozone-recon.classpath" ]]; then
+    echo "ERROR: --exclude-recon requires ${CP_DIR}/ozone-recon.classpath" >&2
+    exit 1
+  fi
+  extract_jar_names "${CP_DIR}/ozone-cli-local.classpath" > "${TMP_WORK}/local_jars.txt"
+  extract_jar_names "${CP_DIR}/ozone-recon.classpath" > "${TMP_WORK}/recon_jars.txt"
+  : > "${TMP_WORK}/core_jars_raw.txt"
+  for core_cp in hdds-server-scm ozone-manager ozone-datanode ozone-s3gateway ozone-cli-other; do
+    if [[ ! -f "${CP_DIR}/${core_cp}.classpath" ]]; then
+      echo "ERROR: --exclude-recon requires ${CP_DIR}/${core_cp}.classpath" >&2
+      exit 1
+    fi
+    extract_jar_names "${CP_DIR}/${core_cp}.classpath" >> "${TMP_WORK}/core_jars_raw.txt"
+  done
+  sort -u "${TMP_WORK}/core_jars_raw.txt" > "${TMP_WORK}/core_jars.txt"
+  # Recon-only closure = (ozone-cli-local intersect ozone-recon) minus core local services.
+  comm -12 "${TMP_WORK}/local_jars.txt" "${TMP_WORK}/recon_jars.txt" > "${TMP_WORK}/local_and_recon.txt"
+  comm -23 "${TMP_WORK}/local_and_recon.txt" "${TMP_WORK}/core_jars.txt" > "${EXCLUDED_JARS_FILE}"
+fi
+
+filter_classpath_file() {
+  local src_cp="$1"
+  local dst_cp="$2"
+  local entries
+  entries="$(extract_classpath_entries "${src_cp}" | awk -v excl="${EXCLUDED_JARS_FILE}" '
+    BEGIN {
+      while ((getline line < excl) > 0) {
+        if (line != "") {
+          drop[line] = 1
+        }
+      }
+      close(excl)
+    }
+    {
+      n = split($0, parts, "/")
+      base = parts[n]
+      if (!(base in drop)) {
+        if (count++ > 0) {
+          printf ":"
+        }
+        printf "%s", $0
+      }
+    }
+  ')"
+  printf 'classpath=%s\n' "${entries}" > "${dst_cp}"
+}
+
+rm -rf "${OUTPUT_DIR}"
+mkdir -p "${OUTPUT_DIR}/bin" \
+  "${OUTPUT_DIR}/etc/hadoop" \
+  "${OUTPUT_DIR}/libexec" \
+  "${OUTPUT_DIR}/log" \
+  "${OUTPUT_DIR}/temp" \
+  "${OUTPUT_DIR}/share/ozone/classpath" \
+  "${OUTPUT_DIR}/share/ozone/lib" \
+  "${OUTPUT_DIR}/share/ozone/web"
+
+for meta_file in LICENSE.txt NOTICE.txt; do
+  if [[ -f "${SOURCE_DIR}/${meta_file}" ]]; then
+    cp -p "${SOURCE_DIR}/${meta_file}" "${OUTPUT_DIR}/"
+  fi
+done
+if [[ -d "${SOURCE_DIR}/licenses" ]]; then
+  cp -pr "${SOURCE_DIR}/licenses" "${OUTPUT_DIR}/"
+fi
+
+cp -p "${SOURCE_DIR}/bin/ozone" "${OUTPUT_DIR}/bin/"
+cp -p "${SOURCE_DIR}/libexec/ozone-config.sh" "${OUTPUT_DIR}/libexec/"
+cp -p "${SOURCE_DIR}/libexec/ozone-functions.sh" "${OUTPUT_DIR}/libexec/"
+if [[ -d "${SOURCE_DIR}/libexec/shellprofile.d" ]]; then
+  cp -pr "${SOURCE_DIR}/libexec/shellprofile.d" "${OUTPUT_DIR}/libexec/"
+fi
+cp -pr "${SOURCE_DIR}/etc/hadoop/." "${OUTPUT_DIR}/etc/hadoop/"
+
+if [[ -d "${SOURCE_DIR}/lib/native" ]]; then
+  mkdir -p "${OUTPUT_DIR}/lib/native"
+  cp -rP "${SOURCE_DIR}/lib/native/." "${OUTPUT_DIR}/lib/native/"
+fi
+
+filter_classpath_file "${CP_DIR}/ozone-cli-local.classpath" "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-local.classpath"
+cp -p "${CP_DIR}/ozone-cli-other.classpath" "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-other.classpath"
+
+{
+  extract_jar_names "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-local.classpath"
+  extract_jar_names "${OUTPUT_DIR}/share/ozone/classpath/ozone-cli-other.classpath"
+} | sort -u > "${TMP_WORK}/required_jars.txt"
+
+while IFS= read -r jar_name; do
+  [[ -z "${jar_name}" ]] && continue
+  if [[ ! -f "${LIB_DIR}/${jar_name}" ]]; then
+    echo "ERROR: Referenced jar missing from source lib: ${LIB_DIR}/${jar_name}" >&2
+    exit 1
+  fi
+  cp -p "${LIB_DIR}/${jar_name}" "${OUTPUT_DIR}/share/ozone/lib/"
+done < "${TMP_WORK}/required_jars.txt"
+
+if [[ -n "${TRIM_ROCKSDB_ARCH}" ]]; then
+  if ! command -v jar >/dev/null 2>&1; then
+    echo "ERROR: JDK 'jar' command is required for --trim-rocksdb-arch" >&2
+    exit 1
+  fi
+  rocksdb_jar=""
+  for candidate in "${OUTPUT_DIR}"/share/ozone/lib/rocksdbjni-*.jar; do
+    if [[ -f "${candidate}" ]]; then
+      rocksdb_jar="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${rocksdb_jar}" ]]; then
+    echo "ERROR: No rocksdbjni-*.jar found under ${OUTPUT_DIR}/share/ozone/lib" >&2
+    exit 1
+  fi
+  case "${TRIM_ROCKSDB_ARCH}" in
+    osx-*)
+      keep_native="librocksdbjni-${TRIM_ROCKSDB_ARCH}.jnilib"
+      ;;
+    win*)
+      keep_native="librocksdbjni-${TRIM_ROCKSDB_ARCH}.dll"
+      ;;
+    *)
+      keep_native="librocksdbjni-${TRIM_ROCKSDB_ARCH}.so"
+      ;;
+  esac
+  unpack_dir="${TMP_WORK}/rocksdbjni"
+  mkdir -p "${unpack_dir}"
+  (
+    cd "${unpack_dir}"
+    jar xf "${rocksdb_jar}"
+    if [[ ! -f "${keep_native}" ]]; then
+      echo "ERROR: Target native library '${keep_native}' not found inside $(basename "${rocksdb_jar}")" >&2
+      exit 1
+    fi
+    for native_file in librocksdbjni-*.so librocksdbjni-*.jnilib librocksdbjni-*.dll; do
+      [[ -e "${native_file}" ]] || continue
+      if [[ "${native_file}" != "${keep_native}" ]]; then
+        rm -f "${native_file}"
+      fi
+    done
+    rm -f "${rocksdb_jar}"
+    if [[ -f META-INF/MANIFEST.MF ]]; then
+      jar cfm "${rocksdb_jar}" META-INF/MANIFEST.MF .
+    else
+      jar cf "${rocksdb_jar}" .
+    fi
+  )
+fi
+
+jar_count="$(find "${OUTPUT_DIR}/share/ozone/lib" -maxdepth 1 -name '*.jar' | wc -l | tr -d ' ')"
+lib_size="$(du -sh "${OUTPUT_DIR}/share/ozone/lib" | awk '{print $1}')"
+echo "Staged slim local Ozone layout at ${OUTPUT_DIR} (${jar_count} jars, share/ozone/lib=${lib_size})"

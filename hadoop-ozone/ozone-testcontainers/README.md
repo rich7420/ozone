@@ -22,7 +22,31 @@ A Testcontainers module so JVM projects can start a single-node Ozone with S3 Ga
 
 ## Usage
 
-Add `org.apache.ozone:ozone-testcontainers` as a test dependency, then:
+Add `org.apache.ozone:ozone-testcontainers` as a test dependency.
+
+### Headless `ozone local` image (recommended)
+
+Use `OzoneContainer.local(...)` with an image built from `hadoop-ozone/dist/src/main/docker/ozone-local/Dockerfile`.
+It exposes a single port (`9878`) for S3 and `/-/ready`, waits via HTTP readiness (30s default timeout),
+enforces explicit SigV4 credentials, and supports startup bucket provisioning (including `:fso` buckets) and CORS:
+
+```java
+try (OzoneContainer ozone = OzoneContainer.local("apache/ozone-local:dev")
+    .withBuckets("raw", "warehouse:fso")) {
+  ozone.start();
+  try (S3Client s3 = S3Client.builder()
+      .endpointOverride(URI.create(ozone.getS3Endpoint()))
+      .credentialsProvider(StaticCredentialsProvider.create(
+          AwsBasicCredentials.create(ozone.getAccessKey(), ozone.getSecretKey())))
+      .region(Region.of(ozone.getRegion()))
+      .forcePathStyle(true)
+      .build()) {
+    // ...
+  }
+}
+```
+
+### Legacy all-in-one quickstart image
 
 ```java
 try (OzoneContainer ozone = new OzoneContainer(DockerImageName.parse("apache/ozone:2.2.1-all-in-one"))) {
